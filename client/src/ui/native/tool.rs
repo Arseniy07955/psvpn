@@ -331,9 +331,7 @@ pub(super) unsafe fn tool_button(item: &DRAWITEMSTRUCT) {
         MapWindowPoints(null_mut(), parent, (&mut wr as *mut RECT).cast(), 2);
         let cx = units((wr.left + wr.right) / 2);
         let cy = units((wr.top + wr.bottom) / 2) + OFFSET.get();
-        if cy < TOOL_HEADER {
-            PILOT
-        } else if layout.wide && SIDEBAR_PAGES.get() && cx >= layout.sidebar_x {
+        if cy < TOOL_HEADER || (layout.wide && SIDEBAR_PAGES.get() && cx >= layout.sidebar_x) {
             PILOT
         } else {
             BG

@@ -166,7 +166,7 @@ unsafe fn blit_snapshot(dc: HDC, snap: &Snapshot) {
 
 unsafe extern "system" fn overlay_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
-        WM_ERASEBKGND => return 1,
+        WM_ERASEBKGND => 1,
         WM_PAINT => {
             let mut ps = PAINTSTRUCT::default();
             let dc = BeginPaint(hwnd, &mut ps);
@@ -176,7 +176,7 @@ unsafe extern "system" fn overlay_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPA
                 }
             });
             EndPaint(hwnd, &ps);
-            return 0;
+            0
         }
         _ => DefWindowProcW(hwnd, msg, wp, lp),
     }

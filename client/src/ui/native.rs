@@ -353,9 +353,7 @@ unsafe fn paint_combo(hwnd: HWND, dc: HDC) {
     } else {
         PANEL
     };
-    let border = if focused {
-        ACCENT
-    } else if dropped {
+    let border = if focused || dropped {
         ACCENT
     } else if disabled {
         DIVIDER
