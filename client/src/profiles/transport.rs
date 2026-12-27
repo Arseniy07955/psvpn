@@ -153,8 +153,21 @@ fn check_benign_sockopt(stream: Obj) -> Result<()> {
             "dialerProxy",
             "acceptProxyProtocol",
             "V6Only",
+            "happyEyeballs",
         ],
     )?;
+    if let Some(he) = sock.0.get("happyEyeballs").filter(|v| !v.is_null()) {
+        let he = Obj::new(he)?;
+        he.only_in(
+            "happyEyeballs",
+            &[
+                "tryDelayMs",
+                "prioritizeIPv6",
+                "interleave",
+                "maxConcurrentTry",
+            ],
+        )?;
+    }
     if !sock.text("dialerProxy")?.is_empty() {
         return Err(unsupported("sockopt", "dialerProxy"));
     }

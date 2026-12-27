@@ -665,7 +665,7 @@ fn json_allowlist_and_document_limits() {
             "network":"hysteria","security":"tls",
             "tlsSettings":{"serverName":"hy.node.example","fingerprint":"chrome","alpn":["h3"],"enableSessionResumption":false},
             "hysteriaSettings":{"version":2,"auth":"dummy-hy"},
-            "sockopt":{"tcpNoDelay":true,"dialerProxy":"","acceptProxyProtocol":false,"V6Only":false,"tcpcongestion":"bbr","tcpMaxSeg":1440,"tcpWindowClamp":600},
+            "sockopt":{"tcpNoDelay":true,"dialerProxy":"","acceptProxyProtocol":false,"V6Only":false,"tcpcongestion":"bbr","tcpMaxSeg":1440,"tcpWindowClamp":600,"happyEyeballs":{"tryDelayMs":250,"prioritizeIPv6":false,"interleave":2,"maxConcurrentTry":4}},
             "finalmask":{"udp":[],"quicParams":{"bbrProfile":"aggressive","congestion":"brutal","maxIdleTimeout":"60s","keepAlivePeriod":"15s","debug":false}}
         }
     }).to_string();
