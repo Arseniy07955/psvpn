@@ -198,7 +198,11 @@ fn sc_output(args: &[&str]) -> Option<(bool, String)> {
 fn service_state_code(query_output: &str) -> Option<u32> {
     query_output.lines().find_map(|line| {
         let trimmed = line.trim();
-        let (_, rest) = trimmed.split_once(':')?;
+        let (key, rest) = trimmed.split_once(':')?;
+        let key = key.trim();
+        if !key.eq_ignore_ascii_case("STATE") && !key.eq_ignore_ascii_case("СОСТОЯНИЕ") {
+            return None;
+        }
         let token = rest.split_whitespace().next()?;
         if token.bytes().all(|b| b.is_ascii_digit()) {
             token.parse().ok()
@@ -212,7 +216,7 @@ pub(super) fn check_bfe_running() -> Result<(), String> {
     let Some((ok, out)) = sc_output(&["query", "BFE"]) else {
         return Ok(());
     };
-    if !ok || service_state_code(&out) != Some(4) {
+    if !ok || matches!(service_state_code(&out), Some(state) if state != 4) {
         return Err(
             "Служба BFE (Base Filtering Engine) отключена или остановлена. Для работы WinDivert выполните от администратора: Set-Service BFE -StartupType Automatic; Start-Service BFE.".into(),
         );
@@ -220,10 +224,19 @@ pub(super) fn check_bfe_running() -> Result<(), String> {
     Ok(())
 }
 
+fn strip_nt_prefix(path: &str) -> &str {
+    path.strip_prefix(r"\??\")
+        .or_else(|| path.strip_prefix(r"\\?\"))
+        .unwrap_or(path)
+}
+
 fn is_psvpn_windivert_path(qc_output: &str, only_if_missing_or_dir: Option<&Path>) -> bool {
     let Some(path_str) = qc_output.lines().find_map(|line| {
-        let (_, rest) = line.split_once(':')?;
-        let val = rest.trim().trim_matches('"');
+        let (key, rest) = line.trim().split_once(':')?;
+        if !key.trim().eq_ignore_ascii_case("BINARY_PATH_NAME") {
+            return None;
+        }
+        let val = strip_nt_prefix(rest.trim().trim_matches('"'));
         let lower = val.to_ascii_lowercase();
         if lower.contains("psvpn-flowseal-") && lower.ends_with("windivert64.sys") {
             Some(val)
@@ -281,15 +294,26 @@ mod tests {
 
     #[test]
     fn detects_only_psvpn_windivert_service_paths() {
-        assert_eq!(
-            service_state_code("        STATE              : 4  RUNNING\r\n"),
-            Some(4)
-        );
-        assert_eq!(
-            service_state_code("        STATE              : 1  STOPPED\r\n"),
-            Some(1)
-        );
-        let psvpn_qc = "        BINARY_PATH_NAME   : C:\\Program Files\\PSVPN-Flowseal-000000000000000000000000\\WinDivert64.sys\r\n";
+        let running_bfe = "\
+SERVICE_NAME: BFE\r\n\
+        TYPE               : 20  WIN32_SHARE_PROCESS\r\n\
+        STATE              : 4  RUNNING\r\n\
+        WIN32_EXIT_CODE    : 0  (0x0)\r\n";
+        assert_eq!(service_state_code(running_bfe), Some(4));
+
+        let stopped_windivert = "\
+SERVICE_NAME: WinDivert\r\n\
+        TYPE               : 1  KERNEL_DRIVER\r\n\
+        STATE              : 1  STOPPED\r\n";
+        assert_eq!(service_state_code(stopped_windivert), Some(1));
+
+        let running_windivert = "\
+SERVICE_NAME: WinDivert\r\n\
+        TYPE               : 1  KERNEL_DRIVER\r\n\
+        STATE              : 4  RUNNING\r\n";
+        assert_eq!(service_state_code(running_windivert), Some(4));
+
+        let psvpn_qc = "        BINARY_PATH_NAME   : \\??\\C:\\Program Files\\PSVPN-Flowseal-000000000000000000000000\\WinDivert64.sys\r\n";
         assert!(is_psvpn_windivert_path(psvpn_qc, None));
         let other_qc = "        BINARY_PATH_NAME   : C:\\Tools\\zapret\\bin\\WinDivert64.sys\r\n";
         assert!(!is_psvpn_windivert_path(other_qc, None));

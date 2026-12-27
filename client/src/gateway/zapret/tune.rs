@@ -215,6 +215,8 @@ pub fn search(
     let target = epic::resolve(host)?;
     let hosts = probes::resolve_hosts(cancel)?;
     let start = options.baseline();
+    super::bundle::check_bfe_running()?;
+    super::bundle::cleanup_psvpn_windivert(None);
     let bundle = Bundle::load(cancel, &progress)?;
     let ports = reserve_ports()?;
     let mut step = 0;
