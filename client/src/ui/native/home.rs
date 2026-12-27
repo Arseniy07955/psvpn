@@ -146,7 +146,7 @@ impl Window {
             .is_some_and(|l| self.hint_height(text, l.pilot - 2 * l.pad) != l.action - 192)
     }
 
-    pub fn home_layout(&mut self, compact: bool, extra: bool, hint: &str) -> HomeLayout {
+    pub fn home_layout(&mut self, compact: bool, extra_rows: i32, hint: &str) -> HomeLayout {
         // Compute from the unscrolled width first; adding a scrollbar can
         // change the single-column breakpoint or wrap an extra line of text.
         let mut width = self.width;
@@ -171,7 +171,7 @@ impl Window {
             } else {
                 0
             };
-            let min_bottom = action + 226 + if extra { 102 } else { 56 };
+            let min_bottom = action + 226 + 56 + 46 * extra_rows;
             let bottom = min_bottom.max((self.height - reserve).min(700));
             let meters = if compact || stacked {
                 bottom
@@ -424,7 +424,7 @@ pub(super) unsafe fn home_button(item: &DRAWITEMSTRUCT) {
     let (base, over, fg, glyph) = match id {
         ACTION if RUNNING.get() => (rgb(0x49283b), STOP, rgb(0xffbdc8), "\u{e7e8}"),
         ACTION | INSTALL | ELEVATE => (PRIMARY, rgb(0x3166ec), WHITE, "\u{e7e8}"),
-        UPDATE => (rgb(0x1b4252), rgb(0x235568), MINT, "\u{e896}"),
+        UPDATE => (rgb(0x164b42), rgb(0x1d6256), rgb(0xdffcf3), "\u{e896}"),
         CHOOSE => (FIELD, BUTTON, WHITE, ""),
         ADD => (bg, BUTTON, ACCENT, "\u{e710}"),
         PING => (bg, BUTTON, ACCENT, "\u{e9d9}"),
@@ -456,6 +456,8 @@ pub(super) unsafe fn home_button(item: &DRAWITEMSTRUCT) {
         ACCENT
     } else if id == CHOOSE {
         BORDER
+    } else if id == UPDATE && !disabled {
+        MINT
     } else {
         fill
     };

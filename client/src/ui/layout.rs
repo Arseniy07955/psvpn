@@ -10,9 +10,9 @@ impl App {
                     .selected
                     .is_some_and(|r| r.node(&self.data).is_zapret())
                 && !gateway::is_elevated());
-        let show_update =
-            self.available_update.is_some() && self.driver && !elevate && !self.lans.is_empty();
-        let extra = !self.driver || elevate || self.lans.is_empty() || show_update;
+        let secondary = !self.driver || elevate || self.lans.is_empty();
+        let show_update = self.available_update.is_some();
+        let extra_rows = i32::from(secondary) + i32::from(show_update);
         let update_label = self
             .available_update
             .as_ref()
@@ -21,7 +21,7 @@ impl App {
         let mtu = self.mtu_text();
         let route = self.home_choose_text();
         let w = &mut self.win;
-        let layout = w.home_layout(compact, extra, &self.message);
+        let layout = w.home_layout(compact, extra_rows, &self.message);
         let left = layout.pad;
         let span = layout.pilot - 2 * left;
         let right = left + span;
@@ -40,9 +40,11 @@ impl App {
                 w.btn(ELEVATE, "Запустить от админа", [left, y + 52, span, 38]);
             } else if self.lans.is_empty() {
                 w.btn(RETRY, "Обновить адаптеры", [left, y + 52, span, 38]);
-            } else if let Some(label) = &update_label {
-                w.btn(UPDATE, label, [left, y + 52, span, 38]);
             }
+        }
+        if let Some(label) = &update_label {
+            let update_y = y + if secondary { 98 } else { 52 };
+            w.btn(UPDATE, label, [left, update_y, span, 38]);
         }
         let y = layout.controls;
         w.label(101, "Подключение", [left, y, span - 100, 30], Small);

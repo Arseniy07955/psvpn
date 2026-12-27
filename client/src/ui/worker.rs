@@ -97,10 +97,7 @@ impl App {
         );
     }
 
-    pub(super) fn start_update(&mut self) -> Result<(), String> {
-        let Some(info) = self.available_update.clone() else {
-            return Ok(());
-        };
+    fn update_prompt_text(info: &crate::updater::UpdateInfo) -> String {
         let notes = if info.notes.is_empty() {
             String::new()
         } else {
@@ -111,14 +108,51 @@ impl App {
         } else {
             String::new()
         };
-        let prompt = format!(
+        format!(
             "Доступна версия PSVPN {} (у вас {}).{notes}\n\nСкачать обновление с GitHub{size_note}, проверить SHA-256 и установить сейчас?\nPSVPN закроется и запустится снова.",
             info.version,
             crate::updater::CURRENT_VERSION
-        );
-        if !self.win.confirm(&prompt) {
-            return Ok(());
+        )
+    }
+
+    fn apply_update_state(&mut self, found: Option<crate::updater::UpdateInfo>) {
+        match found {
+            Some(info) => {
+                self.win
+                    .set_title(&format!("PSVPN — доступно обновление {}", info.version));
+                self.available_update = Some(info);
+            }
+            None => {
+                self.win.set_title("PSVPN");
+                self.available_update = None;
+                self.update_notified = false;
+            }
         }
+    }
+
+    fn maybe_notify_update(&mut self) {
+        if self.update_notified
+            || self.session.is_some()
+            || self.task.is_some()
+            || self.page != Page::Home
+        {
+            return;
+        }
+        if self.win.send(ADAPTER, CB_GETDROPPEDSTATE, 0, 0) != 0
+            || self.win.send(MTU_MODE, CB_GETDROPPEDSTATE, 0, 0) != 0
+        {
+            return;
+        }
+        let Some(info) = self.available_update.clone() else {
+            return;
+        };
+        self.update_notified = true;
+        if self.win.confirm(&Self::update_prompt_text(&info)) {
+            self.begin_update_download(info);
+        }
+    }
+
+    fn begin_update_download(&mut self, info: crate::updater::UpdateInfo) {
         let html_url = info.html_url.clone();
         self.spawn(
             "Подготовка обновления…",
@@ -142,6 +176,17 @@ impl App {
                 .map_err(|err| format!("{err}\n{html_url}"))
             },
         );
+    }
+
+    pub(super) fn start_update(&mut self) -> Result<(), String> {
+        let Some(info) = self.available_update.clone() else {
+            return Ok(());
+        };
+        self.update_notified = true;
+        if !self.win.confirm(&Self::update_prompt_text(&info)) {
+            return Ok(());
+        }
+        self.begin_update_download(info);
         Ok(())
     }
 
@@ -623,14 +668,15 @@ impl App {
             Output::UpdateChecked(found) => {
                 if let Some(info) = found {
                     let version = info.version.clone();
-                    self.available_update = Some(info);
+                    self.apply_update_state(Some(info));
+                    self.update_notified = true;
                     self.hint(format!("Доступна новая версия PSVPN {version}."), false);
                     self.controls();
                     if self.page == Page::Home {
                         self.render(false);
                     }
                 } else {
-                    self.available_update = None;
+                    self.apply_update_state(None);
                     self.hint(
                         format!(
                             "Установлена последняя версия (v{}).",
@@ -657,7 +703,7 @@ impl App {
                     self.update_rx = None;
                     if let Ok(Some(info)) = result {
                         let version = info.version.clone();
-                        self.available_update = Some(info);
+                        self.apply_update_state(Some(info));
                         if self.session.is_none() && self.task.is_none() {
                             if self.page == Page::Home
                                 && self.win.send(ADAPTER, CB_GETDROPPEDSTATE, 0, 0) == 0
@@ -677,6 +723,7 @@ impl App {
                 Err(mpsc::TryRecvError::Empty) => {}
             }
         }
+        self.maybe_notify_update();
         while let Some(task) = &self.task {
             let result = match task.rx.try_recv() {
                 Ok(value) => value,

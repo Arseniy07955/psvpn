@@ -871,6 +871,13 @@ impl Window {
             }
         }
     }
+    pub fn set_title(&self, value: &str) {
+        unsafe {
+            if window_text(self.hwnd) != value {
+                SetWindowTextW(self.hwnd, wide(value).as_ptr());
+            }
+        }
+    }
     pub fn focus(&self, id: i32) {
         unsafe {
             SetFocus(self.get(id));

@@ -148,6 +148,7 @@ struct App {
     task: Option<Task>,
     session: Option<Session>,
     available_update: Option<crate::updater::UpdateInfo>,
+    update_notified: bool,
     update_rx:
         Option<std::sync::mpsc::Receiver<Result<Option<crate::updater::UpdateInfo>, String>>>,
     counts: String,
@@ -222,6 +223,7 @@ impl App {
             task: None,
             session: None,
             available_update: None,
+            update_notified: false,
             update_rx,
             counts: ZERO.into(),
             dns_counts: ZERO_DNS.into(),
@@ -1308,10 +1310,11 @@ mod tests {
             html_url: "https://github.com/Arseniy07955/psvpn/releases/tag/v2.1.0".into(),
             kind: crate::updater::InstallKind::Portable,
         });
-        // When Zapret is selected without elevation, ELEVATE keeps priority on Home while Guide still offers Update.
+        // When Zapret is selected without elevation, both ELEVATE and UPDATE are visible on Home.
         if !gateway::is_elevated() {
             app.navigate(Page::Home);
             assert!(!app.win.get(ELEVATE).is_null());
+            assert!(!app.win.get(UPDATE).is_null());
             app.navigate(Page::Guide);
             assert_eq!(app.win.text(CHECK_UPDATE), "Обновить до 2.1.0");
         }
