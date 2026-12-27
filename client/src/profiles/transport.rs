@@ -212,9 +212,25 @@ pub(super) fn query(stream: Obj, sing: bool) -> Result<String> {
         "ws" | "xhttp" => {
             let mut extra = serde_json::Map::new();
             if network == "ws" {
-                t.only(&["type", "host", "headers", "path", "acceptProxyProtocol"])?;
+                t.only_in(
+                    "wsSettings",
+                    &[
+                        "type",
+                        "host",
+                        "headers",
+                        "path",
+                        "acceptProxyProtocol",
+                        "heartbeatPeriod",
+                    ],
+                )?;
                 if t.enabled("acceptProxyProtocol")? {
-                    return Err(UNSUPPORTED.into());
+                    return Err(unsupported("wsSettings", "acceptProxyProtocol"));
+                }
+                if t.0.contains_key("heartbeatPeriod") {
+                    query += &param(
+                        "heartbeatPeriod",
+                        &t.number("heartbeatPeriod", 0)?.to_string(),
+                    );
                 }
             } else {
                 let mut allowed = vec!["type", "host", "headers", "path", "mode", "extra"];
@@ -225,6 +241,9 @@ pub(super) fn query(stream: Obj, sing: bool) -> Result<String> {
                     extra = outbound::xhttp_extra_from_obj(obj)?;
                 }
                 for key in outbound::XHTTP_TUNING_KEYS {
+                    if matches!(*key, "mode" | "path") {
+                        continue;
+                    }
                     if let Some(val) = t.0.get(*key).filter(|v| !v.is_null()) {
                         let clean = outbound::xhttp_extra_field(key, val)?;
                         if let Some(existing) = extra.get(*key) {
@@ -422,6 +441,7 @@ pub(super) fn xray_hysteria(server: Obj, stream: Obj, v2: bool) -> Result<String
         "quicParams",
         &[
             "bbrProfile",
+            "congestion",
             "brutalUp",
             "brutalDown",
             "maxIdleTimeout",
@@ -447,6 +467,7 @@ pub(super) fn xray_hysteria(server: Obj, stream: Obj, v2: bool) -> Result<String
             + &xray_security(stream, true)?
             + &obfs(mask, false)?
             + &param("bbr_profile", quic.text("bbrProfile")?)
+            + &param("congestion", quic.text("congestion")?)
             + &rate(quic, "brutalUp", "upmbps")?
             + &rate(quic, "brutalDown", "downmbps")?
             + &timeout

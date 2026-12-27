@@ -31,6 +31,8 @@ const XMUX_RANGE_KEYS: &[&str] = &[
     "hMaxReusableSecs",
 ];
 pub(super) const XHTTP_TUNING_KEYS: &[&str] = &[
+    "mode",
+    "path",
     "xPaddingBytes",
     "xPaddingObfsMode",
     "xPaddingKey",
@@ -179,6 +181,13 @@ pub(super) fn xhttp_extra_field(key: &str, val: &Value) -> Result<Value, String>
     }
     let s = val.as_str().ok_or(BAD_XHTTP_EXTRA)?;
     match key {
+        "mode" => {
+            if !matches!(s, "auto" | "packet-up" | "stream-up" | "stream-one") {
+                return Err(BAD_XHTTP_EXTRA.into());
+            }
+            Ok(Value::String(s.to_owned()))
+        }
+        "path" => Ok(Value::String(http_path(s.to_owned())?)),
         "uplinkHTTPMethod" => {
             let m = s.to_ascii_uppercase();
             if !matches!(
@@ -357,6 +366,13 @@ fn quic(q: &mut Options) -> Result<Value, String> {
         }
         params["bbrProfile"] = json!(profile);
     }
+    if let Some(congestion) = q.remove("congestion") {
+        let congestion = congestion.to_ascii_lowercase();
+        if !matches!(congestion.as_str(), "bbr" | "brutal" | "force-brutal") {
+            return Err("Hysteria 2: для congestion допустимы bbr, brutal и force-brutal.".into());
+        }
+        params["congestion"] = json!(congestion);
+    }
     for (field, key, alt) in [
         ("brutalUp", "upmbps", "up_mbps"),
         ("brutalDown", "downmbps", "down_mbps"),
@@ -390,6 +406,182 @@ fn quic(q: &mut Options) -> Result<Value, String> {
     Ok(params)
 }
 
+fn parse_mbps_value(v: &Value) -> Result<u32, String> {
+    const ERR: &str = "Скорость Hysteria 2 должна быть целым числом от 0 до 100000 Мбит/с.";
+    if let Some(n) = v.as_u64() {
+        return u32::try_from(n)
+            .ok()
+            .filter(|&x| x <= 100_000)
+            .ok_or_else(|| ERR.into());
+    }
+    let s = v.as_str().ok_or(ERR)?.trim();
+    if s.is_empty() {
+        return Ok(0);
+    }
+    let digits = s
+        .len()
+        .checked_sub(4)
+        .filter(|_| s.to_ascii_lowercase().ends_with("mbps"))
+        .map_or(s, |idx| s[..idx].trim_end());
+    decimal(digits)
+        .filter(|&n| n <= 100_000)
+        .ok_or_else(|| ERR.into())
+}
+
+fn parse_hy2_seconds(v: &Value, field: &str, min: u32, max: u32) -> Result<Option<u32>, String> {
+    let parsed = match v {
+        Value::Number(n) => n.as_u64().and_then(|x| u32::try_from(x).ok()),
+        Value::String(s) => seconds(s.trim()),
+        _ => None,
+    };
+    match parsed {
+        Some(0) => Ok(None),
+        Some(n) if (min..=max).contains(&n) => Ok(Some(n)),
+        _ => Err(format!(
+            "Hysteria 2: {field} — от {min} до {max} целых секунд или 0 для настроек по умолчанию."
+        )),
+    }
+}
+
+fn apply_hy2_finalmask(
+    raw: &str,
+    params: &mut Value,
+    udp_out: &mut Option<Value>,
+    secrets: &mut Vec<String>,
+) -> Result<(), String> {
+    const BAD_FM: &str = "В параметре fm ссылки Hysteria 2 есть неподдерживаемые настройки.";
+    let trimmed = raw.trim();
+    if matches!(trimmed, "" | "{}" | "null") {
+        return Ok(());
+    }
+    let parsed = document::read(trimmed).map_err(|_| BAD_FM.to_owned())?;
+    let obj = parsed.as_object().ok_or(BAD_FM)?;
+    for (section, val) in obj {
+        match section.as_str() {
+            "quicParams" => {
+                let q = val.as_object().ok_or(BAD_FM)?;
+                for (k, v) in q {
+                    match k.as_str() {
+                        "debug" => {
+                            if v.as_bool() != Some(false) {
+                                return Err(BAD_FM.into());
+                            }
+                        }
+                        "bbrProfile" => {
+                            let p = v.as_str().ok_or(BAD_FM)?.to_ascii_lowercase();
+                            if !matches!(p.as_str(), "standard" | "conservative" | "aggressive") {
+                                return Err(BAD_FM.into());
+                            }
+                            if let Some(prev) = params.get("bbrProfile") {
+                                if prev.as_str() != Some(p.as_str()) {
+                                    return Err(BAD_FM.into());
+                                }
+                            } else {
+                                params["bbrProfile"] = json!(p);
+                            }
+                        }
+                        "congestion" => {
+                            let c = v.as_str().ok_or(BAD_FM)?.to_ascii_lowercase();
+                            if !matches!(c.as_str(), "bbr" | "brutal" | "force-brutal") {
+                                return Err(BAD_FM.into());
+                            }
+                            if let Some(prev) = params.get("congestion") {
+                                if prev.as_str() != Some(c.as_str()) {
+                                    return Err(BAD_FM.into());
+                                }
+                            } else {
+                                params["congestion"] = json!(c);
+                            }
+                        }
+                        "brutalUp" | "brutalDown" => {
+                            let mbps = parse_mbps_value(v)?;
+                            if mbps > 0 {
+                                let formatted = format!("{mbps} mbps");
+                                if let Some(prev) = params.get(k) {
+                                    if prev.as_str() != Some(formatted.as_str()) {
+                                        return Err(BAD_FM.into());
+                                    }
+                                } else {
+                                    params[k] = json!(formatted);
+                                }
+                            }
+                        }
+                        "maxIdleTimeout" => {
+                            if let Some(n) = parse_hy2_seconds(v, "maxIdleTimeout", 4, 120)? {
+                                if let Some(prev) = params.get("maxIdleTimeout") {
+                                    if prev.as_u64() != Some(u64::from(n)) {
+                                        return Err(BAD_FM.into());
+                                    }
+                                } else {
+                                    params["maxIdleTimeout"] = json!(n);
+                                }
+                            }
+                        }
+                        "keepAlivePeriod" => {
+                            if let Some(n) = parse_hy2_seconds(v, "keepAlivePeriod", 2, 60)? {
+                                if let Some(prev) = params.get("keepAlivePeriod") {
+                                    if prev.as_u64() != Some(u64::from(n)) {
+                                        return Err(BAD_FM.into());
+                                    }
+                                } else {
+                                    params["keepAlivePeriod"] = json!(n);
+                                }
+                            }
+                        }
+                        _ => return Err(BAD_FM.into()),
+                    }
+                }
+            }
+            "udp" => {
+                let items = val.as_array().ok_or(BAD_FM)?;
+                if items.is_empty() {
+                    continue;
+                }
+                let [entry] = items.as_slice() else {
+                    return Err(BAD_FM.into());
+                };
+                let entry = entry.as_object().ok_or(BAD_FM)?;
+                if entry
+                    .keys()
+                    .any(|k| !matches!(k.as_str(), "type" | "settings"))
+                {
+                    return Err(BAD_FM.into());
+                }
+                let kind = entry.get("type").and_then(Value::as_str).ok_or(BAD_FM)?;
+                if kind.eq_ignore_ascii_case("none") {
+                    continue;
+                }
+                if kind != "salamander" {
+                    return Err(BAD_FM.into());
+                }
+                let settings = entry
+                    .get("settings")
+                    .and_then(Value::as_object)
+                    .ok_or(BAD_FM)?;
+                if settings.len() != 1 {
+                    return Err(BAD_FM.into());
+                }
+                let pass = settings
+                    .get("password")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                    .ok_or(BAD_FM)?;
+                let mask_val = json!([{"type":"salamander", "settings":{"password":pass}}]);
+                if let Some(prev) = udp_out.as_ref() {
+                    if prev != &mask_val {
+                        return Err(BAD_FM.into());
+                    }
+                } else {
+                    *udp_out = Some(mask_val);
+                    secrets.push(pass.to_owned());
+                }
+            }
+            _ => return Err(BAD_FM.into()),
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn hysteria(
     p: &Profile,
     auth: &str,
@@ -404,10 +596,8 @@ pub(super) fn hysteria(
     }
     let mut stream = json!({"network":"hysteria", "security":"tls", "tlsSettings":tls(p,q)?,
         "hysteriaSettings":{"version":2, "auth":auth}});
-    let params = quic(q)?;
-    if params != json!({}) {
-        stream["finalmask"]["quicParams"] = params;
-    }
+    let mut params = quic(q)?;
+    let mut udp_out = None;
     let obfs = q.take("obfs");
     if !obfs.is_empty() {
         let password = q.take("obfs-password");
@@ -416,10 +606,19 @@ pub(super) fn hysteria(
         } else if obfs != "salamander" || password.trim().is_empty() {
             return Err("Для Hysteria 2 поддерживается только obfs=salamander с паролем.".into());
         } else {
-            stream["finalmask"]["udp"] =
-                json!([{"type":"salamander", "settings":{"password":password}}]);
+            udp_out = Some(json!([{"type":"salamander", "settings":{"password":password}}]));
             secrets.push(password);
         }
+    }
+    let fm = q.take("fm");
+    if !fm.is_empty() {
+        apply_hy2_finalmask(&fm, &mut params, &mut udp_out, secrets)?;
+    }
+    if params != json!({}) {
+        stream["finalmask"]["quicParams"] = params;
+    }
+    if let Some(udp) = udp_out {
+        stream["finalmask"]["udp"] = udp;
     }
     Ok(
         json!({"protocol":"hysteria", "settings":{"version":2,"address":p.host,"port":p.port}, "streamSettings":stream}),
@@ -534,8 +733,20 @@ pub(super) fn vless(
             }
         }
         "ws" => {
-            stream["wsSettings"] =
-                json!({"host":header_host(&q.take("host"))?, "path":http_path(q.take("path"))?})
+            let mut ws =
+                json!({"host":header_host(&q.take("host"))?, "path":http_path(q.take("path"))?});
+            if let Some(hb) = q.remove("heartbeatPeriod") {
+                match seconds(&hb) {
+                    Some(0) => (),
+                    Some(n) if (1..=3600).contains(&n) => ws["heartbeatPeriod"] = json!(n),
+                    _ => {
+                        return Err(
+                            "WebSocket heartbeatPeriod должен быть от 0 до 3600 секунд.".into()
+                        )
+                    }
+                }
+            }
+            stream["wsSettings"] = ws;
         }
         "grpc" => {
             let mode = q.defaulted("mode", "gun");

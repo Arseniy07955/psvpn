@@ -28,8 +28,17 @@ fn embedded_xray_accepts_generated_configs() {
     let Some(path) = std::env::var_os("PSVPN_TEST_XRAY") else {
         return;
     };
-    let ws = vless("type=ws&security=tls&sni=node.example&path=%2Fsocket");
+    let ws = vless("type=ws&security=tls&sni=node.example&path=%2Fsocket&heartbeatPeriod=15");
+    let hy_fm = json!({"quicParams":{"debug":false,"brutalUp":"100 mbps","bbrProfile":"aggressive","brutalDown":"100 mbps","congestion":"brutal","maxIdleTimeout":60,"keepAlivePeriod":15}});
+    let hy_fm_enc = percent_encoding::utf8_percent_encode(
+        &hy_fm.to_string(),
+        percent_encoding::NON_ALPHANUMERIC,
+    )
+    .to_string();
+    let hy_fm_link = format!("{HY}?sni=node.example&fm={hy_fm_enc}");
     let xhttp_extra = json!({
+        "mode": "packet-up",
+        "path": "/game",
         "headers": {"User-Agent": "PSVPN-Test"},
         "uplinkHTTPMethod": "GET",
         "xPaddingBytes": "100-1000",
@@ -56,6 +65,7 @@ fn embedded_xray_accepts_generated_configs() {
     for link in [
         &ws,
         &xhttp_link,
+        &hy_fm_link,
         HY,
         TUNED,
         &obfs,
@@ -670,5 +680,34 @@ fn json_allowlist_and_document_limits() {
         hy_out["streamSettings"]["finalmask"]["quicParams"]["keepAlivePeriod"],
         15
     );
+    let hy_fm = json!({"quicParams":{"debug":false,"brutalUp":"100 mbps","bbrProfile":"aggressive","brutalDown":"100 mbps","congestion":"brutal","maxIdleTimeout":60,"keepAlivePeriod":15}});
+    let hy_fm_enc = percent_encoding::utf8_percent_encode(
+        &hy_fm.to_string(),
+        percent_encoding::NON_ALPHANUMERIC,
+    )
+    .to_string();
+    let hy_fm_out = outbound(
+        &parse(&format!("{HY}?sni=node.example&fm={hy_fm_enc}")).unwrap(),
+        "hysteria",
+    );
+    assert_eq!(
+        hy_fm_out["streamSettings"]["finalmask"]["quicParams"]["congestion"],
+        "brutal"
+    );
+    assert_eq!(
+        hy_fm_out["streamSettings"]["finalmask"]["quicParams"]["brutalUp"],
+        "100 mbps"
+    );
+    rejected(parse(&format!(
+        "{HY}?fm=%7B%22quicParams%22%3A%7B%22debug%22%3Atrue%7D%7D"
+    )));
+    let ws_hb = outbound(
+        &parse(&vless(
+            "type=ws&security=tls&sni=node.example&path=%2Fws&heartbeatPeriod=15",
+        ))
+        .unwrap(),
+        "vless",
+    );
+    assert_eq!(ws_hb["streamSettings"]["wsSettings"]["heartbeatPeriod"], 15);
     assert!(hy_out["streamSettings"]["finalmask"].get("udp").is_none());
 }
