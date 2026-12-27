@@ -533,18 +533,45 @@ fn outbound_suffix(obj: Obj) -> String {
     }
 }
 
+fn is_balancer_config(obj: Obj) -> bool {
+    let has_balancers = obj
+        .0
+        .get("routing")
+        .and_then(Value::as_object)
+        .and_then(|r| r.get("balancers"))
+        .and_then(Value::as_array)
+        .is_some_and(|a| !a.is_empty());
+    let has_obs = ["observatory", "burstObservatory"].iter().any(|key| {
+        obj.0
+            .get(*key)
+            .and_then(Value::as_object)
+            .is_some_and(|o| !o.is_empty())
+    });
+    has_balancers || has_obs
+}
+
 pub(super) fn parse_with_report(text: &str) -> Result<(Vec<Profile>, ImportReport)> {
     let root = document::read(text)?;
     let mut list = List::default();
     let items = root
         .as_array()
         .map_or(std::slice::from_ref(&root), Vec::as_slice);
+    let has_standalone = items.iter().any(|item| match item {
+        Value::Object(obj) => !is_balancer_config(Obj(obj)),
+        Value::String(_) => root.is_array(),
+        _ => false,
+    });
     for item in items {
         if list.over_limit() {
             break;
         }
         let result = match item {
-            Value::Object(obj) => list.config(Obj(obj)),
+            Value::Object(obj) => {
+                if has_standalone && is_balancer_config(Obj(obj)) {
+                    continue;
+                }
+                list.config(Obj(obj))
+            }
             Value::String(s) if root.is_array() => {
                 let link = s.trim();
                 let Some((scheme, _)) = link.split_once("://") else {

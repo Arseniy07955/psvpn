@@ -306,6 +306,9 @@ fn tls(p: &Profile, q: &mut Options) -> Result<Value, String> {
     let mut settings = json!({"serverName":name});
     if !hy2 {
         settings["fingerprint"] = json!(fingerprint(q)?);
+    } else {
+        // Some JSON templates include TLS fingerprint on Hysteria 2; ignore it cleanly.
+        let _ = q.remove("fp");
     }
     let alpn = q.defaulted("alpn", if hy2 { "h3" } else { "" });
     let alpn = if hy2 {

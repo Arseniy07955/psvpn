@@ -142,13 +142,28 @@ fn check_benign_sockopt(stream: Obj) -> Result<()> {
             "tcpKeepAliveInterval",
             "tcpKeepAliveIdle",
             "tcpUserTimeout",
+            "tcpWindowClamp",
+            "tcpMaxSeg",
             "tcpMptcp",
             "tcpCongestion",
+            "tcpcongestion",
             "domainStrategy",
             "mark",
             "tproxy",
+            "dialerProxy",
+            "acceptProxyProtocol",
+            "V6Only",
         ],
     )?;
+    if !sock.text("dialerProxy")?.is_empty() {
+        return Err(unsupported("sockopt", "dialerProxy"));
+    }
+    if sock.enabled("acceptProxyProtocol")? {
+        return Err(unsupported("sockopt", "acceptProxyProtocol"));
+    }
+    if sock.enabled("V6Only")? {
+        return Err(unsupported("sockopt", "V6Only"));
+    }
     if sock.0.contains_key("mark") && sock.number("mark", 0)? != 0 {
         return Err(unsupported("sockopt", "mark"));
     }

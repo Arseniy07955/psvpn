@@ -663,10 +663,10 @@ fn json_allowlist_and_document_limits() {
         "settings":{"version":2,"address":"hy.node.example","port":443},
         "streamSettings":{
             "network":"hysteria","security":"tls",
-            "tlsSettings":{"serverName":"hy.node.example"},
+            "tlsSettings":{"serverName":"hy.node.example","fingerprint":"chrome","alpn":["h3"],"enableSessionResumption":false},
             "hysteriaSettings":{"version":2,"auth":"dummy-hy"},
-            "sockopt":{"tcpNoDelay":true},
-            "finalmask":{"udp":[],"quicParams":{"bbrProfile":"aggressive","maxIdleTimeout":"60s","keepAlivePeriod":"15s","debug":false}}
+            "sockopt":{"tcpNoDelay":true,"dialerProxy":"","acceptProxyProtocol":false,"V6Only":false,"tcpcongestion":"bbr","tcpMaxSeg":1440,"tcpWindowClamp":600},
+            "finalmask":{"udp":[],"quicParams":{"bbrProfile":"aggressive","congestion":"brutal","maxIdleTimeout":"60s","keepAlivePeriod":"15s","debug":false}}
         }
     }).to_string();
     let hy_nodes = imported(&hy_json);
@@ -680,6 +680,20 @@ fn json_allowlist_and_document_limits() {
         hy_out["streamSettings"]["finalmask"]["quicParams"]["keepAlivePeriod"],
         15
     );
+    assert_eq!(
+        hy_out["streamSettings"]["finalmask"]["quicParams"]["congestion"],
+        "brutal"
+    );
+    // Balancer configs are skipped when standalone configs exist in the same JSON array.
+    let mixed_bal = json!([
+        {"remarks":"Авто выбор","routing":{"balancers":[{"tag":"bal"}]},"observatory":{"subjectSelector":["p"]},
+            "outbounds":[{"protocol":"vless","settings":{"address":"dup.example","port":443,"id":ID},"streamSettings":{"network":"tcp","security":"tls"}}]},
+        {"remarks":"Single","outbounds":[{"protocol":"vless","settings":{"address":"solo.example","port":443,"id":ID},"streamSettings":{"network":"tcp","security":"tls"}}]}
+    ]).to_string();
+    let (only_solo, _, report) = parse_list_with_report(&mixed_bal).unwrap();
+    assert_eq!(only_solo.len(), 1);
+    assert_eq!(only_solo[0].name, "Single");
+    assert_eq!(report.skipped, 0);
     let hy_fm = json!({"quicParams":{"debug":false,"brutalUp":"100 mbps","bbrProfile":"aggressive","brutalDown":"100 mbps","congestion":"brutal","maxIdleTimeout":60,"keepAlivePeriod":15}});
     let hy_fm_enc = percent_encoding::utf8_percent_encode(
         &hy_fm.to_string(),
