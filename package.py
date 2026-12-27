@@ -32,7 +32,7 @@ client/src/gateway/zapret/ports.rs client/src/gateway/zapret/probes.rs client/sr
 client/src/store/file.rs client/src/store/subscription.rs client/src/store/tests.rs client/src/store/winhttp.rs
 client/src/profiles/document.rs client/src/profiles/import.rs client/src/profiles/link.rs client/src/profiles/outbound.rs
 client/src/profiles/tests.rs client/src/profiles/transport.rs
-client/src/ui/layout.rs client/src/ui/library.rs client/src/ui/native.rs client/src/ui/native/home.rs client/src/ui/worker.rs
+client/src/ui/layout.rs client/src/ui/library.rs client/src/ui/native.rs client/src/ui/native/home.rs client/src/ui/native/tool.rs client/src/ui/native/transition.rs client/src/ui/worker.rs
 stats.rs engine/Cargo.lock engine/Cargo.toml engine/LICENSE engine/README.md
 '''.split(), *('engine/src/' + name for name in '''
 lib.rs main.rs metrics.rs udp_tests.rs packet/layer/arp.rs packet/layer/ethernet.rs packet/layer/icmpv4.rs
