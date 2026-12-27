@@ -17,6 +17,8 @@ pub(super) enum Output {
     Measured(Row, Option<Score>, Option<String>, usize, usize),
     Progress(usize, usize),
     Complete(bool, Option<String>),
+    UpdateChecked(Option<crate::updater::UpdateInfo>),
+    UpdateReady(crate::updater::PreparedUpdate),
 }
 type Reply = Result<Output, String>;
 pub(super) struct Task {
@@ -88,6 +90,61 @@ impl App {
             let _ = tx.send(f(&stop, &tx));
         });
     }
+    pub(super) fn check_updates_manual(&mut self) {
+        self.spawn(
+            "Проверяем обновления на GitHub…",
+            move |_, _| crate::updater::check_latest().map(Output::UpdateChecked),
+        );
+    }
+
+    pub(super) fn start_update(&mut self) -> Result<(), String> {
+        let Some(info) = self.available_update.clone() else {
+            return Ok(());
+        };
+        let notes = if info.notes.is_empty() {
+            String::new()
+        } else {
+            format!("\n\n{}", info.notes)
+        };
+        let size_note = if info.asset_size > 0 {
+            format!(" ({:.1} МБ)", info.asset_size as f64 / (1024.0 * 1024.0))
+        } else {
+            String::new()
+        };
+        let prompt = format!(
+            "Доступна версия PSVPN {} (у вас {}).{notes}\n\nСкачать обновление с GitHub{size_note}, проверить SHA-256 и установить сейчас?\nPSVPN закроется и запустится снова.",
+            info.version,
+            crate::updater::CURRENT_VERSION
+        );
+        if !self.win.confirm(&prompt) {
+            return Ok(());
+        }
+        let html_url = info.html_url.clone();
+        self.spawn(
+            "Подготовка обновления…",
+            move |stop, tx| {
+                crate::updater::download_and_prepare(&info, stop, |done, total| {
+                    let text = if total > 0 {
+                        format!(
+                            "Загружаем обновление: {:.1} / {:.1} МБ…",
+                            done as f64 / (1024.0 * 1024.0),
+                            total as f64 / (1024.0 * 1024.0)
+                        )
+                    } else {
+                        format!(
+                            "Загружаем обновление: {:.1} МБ…",
+                            done as f64 / (1024.0 * 1024.0)
+                        )
+                    };
+                    let _ = tx.send(Ok(Output::Note(text)));
+                })
+                .map(Output::UpdateReady)
+                .map_err(|err| format!("{err}\n{html_url}"))
+            },
+        );
+        Ok(())
+    }
+
     pub(super) fn cancel(&mut self) {
         if let Some(task) = &self.task {
             task.stop.store(true, Ordering::Release);
@@ -563,10 +620,63 @@ impl App {
                 }
             }
             Output::Measured(..) => unreachable!(),
+            Output::UpdateChecked(found) => {
+                if let Some(info) = found {
+                    let version = info.version.clone();
+                    self.available_update = Some(info);
+                    self.hint(format!("Доступна новая версия PSVPN {version}."), false);
+                    self.controls();
+                    if self.page == Page::Home {
+                        self.render(false);
+                    }
+                } else {
+                    self.available_update = None;
+                    self.hint(
+                        format!(
+                            "Установлена последняя версия (v{}).",
+                            crate::updater::CURRENT_VERSION
+                        ),
+                        false,
+                    );
+                    self.controls();
+                }
+            }
+            Output::UpdateReady(prepared) => {
+                crate::updater::schedule_launch(prepared);
+                unsafe {
+                    PostMessageW(self.win.hwnd, WM_CLOSE, 0, 0);
+                }
+            }
         }
         Ok(())
     }
     pub(super) fn tick(&mut self) {
+        if let Some(rx) = &self.update_rx {
+            match rx.try_recv() {
+                Ok(result) => {
+                    self.update_rx = None;
+                    if let Ok(Some(info)) = result {
+                        let version = info.version.clone();
+                        self.available_update = Some(info);
+                        if self.session.is_none() && self.task.is_none() {
+                            if self.page == Page::Home
+                                && self.win.send(ADAPTER, CB_GETDROPPEDSTATE, 0, 0) == 0
+                                && self.win.send(MTU_MODE, CB_GETDROPPEDSTATE, 0, 0) == 0
+                            {
+                                self.render(false);
+                            } else if self.page == Page::Guide {
+                                self.hint(format!("Доступно обновление PSVPN {version}."), false);
+                                self.controls();
+                            }
+                        }
+                    }
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.update_rx = None;
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+        }
         while let Some(task) = &self.task {
             let result = match task.rx.try_recv() {
                 Ok(value) => value,
@@ -602,7 +712,18 @@ impl App {
             if cancelled {
                 self.hint("Операция отменена.", false);
             } else if let Err(error) = self.finish(result) {
-                self.hint(safe_error(error), true);
+                if let Some((msg, url)) = error.split_once("\nhttps://github.com/") {
+                    let full_url = format!("https://github.com/{url}");
+                    self.hint(safe_error(msg.to_owned()), true);
+                    if self
+                        .win
+                        .confirm(&format!("{msg}\n\nОткрыть страницу релизов на GitHub?"))
+                    {
+                        crate::updater::open_releases_page(&full_url);
+                    }
+                } else {
+                    self.hint(safe_error(error), true);
+                }
             }
             self.controls();
         }

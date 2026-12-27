@@ -5,6 +5,7 @@ mod gateway;
 mod profiles;
 mod store;
 mod ui;
+mod updater;
 
 use std::ptr::{null, null_mut};
 use windows_sys::{
@@ -59,7 +60,7 @@ fn main() -> std::process::ExitCode {
                 );
                 return 1.into();
             }
-            let wait_for_exit = mode == "--elevated";
+            let wait_for_exit = mode == "--elevated" || mode == "--updated";
             let mut mutex = CreateMutexW(null(), 0, w!("Local\\ConsoleGateway.Single.10-6-0-2"));
             let mut exists = GetLastError() == ERROR_ALREADY_EXISTS;
             if wait_for_exit && exists && !mutex.is_null() {
@@ -82,8 +83,14 @@ fn main() -> std::process::ExitCode {
                 }
                 return if mutex.is_null() { 1.into() } else { 0.into() };
             }
+            if !check {
+                updater::cleanup_old_files();
+            }
             let result = ui::run(check);
             CloseHandle(mutex);
+            if result.is_ok() {
+                updater::run_pending_launch();
+            }
             match result {
                 Ok(()) => 0,
                 Err(message) => {

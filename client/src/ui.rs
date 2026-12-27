@@ -51,6 +51,8 @@ const ELEVATE: i32 = 47;
 const TUNE: i32 = 48;
 const RESTORE: i32 = 49;
 const SETTINGS: i32 = 50;
+const UPDATE: i32 = 51;
+const CHECK_UPDATE: i32 = 52;
 const CONSOLE_HINT: i32 = 201;
 const COPY_HINT: &str = "Введите IP и DNS вручную. Клик по строке копирует значение.";
 const IP: i32 = 203;
@@ -64,7 +66,10 @@ fn is_setting(id: i32) -> bool {
 }
 fn is_button(id: i32) -> bool {
     (HELP..=COPY_DIAG).contains(&id)
-        || matches!(id, REFRESH_ALL | ELEVATE | TUNE | RESTORE | SETTINGS)
+        || matches!(
+            id,
+            REFRESH_ALL | ELEVATE | TUNE | RESTORE | SETTINGS | UPDATE | CHECK_UPDATE
+        )
         || is_setting(id)
 }
 fn normalize_crlf(text: &str) -> String {
@@ -142,6 +147,9 @@ struct App {
     zapret_note: Option<String>,
     task: Option<Task>,
     session: Option<Session>,
+    available_update: Option<crate::updater::UpdateInfo>,
+    update_rx:
+        Option<std::sync::mpsc::Receiver<Result<Option<crate::updater::UpdateInfo>, String>>>,
     counts: String,
     dns_counts: String,
     rate: String,
@@ -182,6 +190,16 @@ impl App {
             .unwrap_or(0);
         let selected = active(&data);
         let region = data.zapret.map_or(0, |z| z.region);
+        let update_rx = if check {
+            None
+        } else {
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(1500));
+                let _ = tx.send(crate::updater::check_latest());
+            });
+            Some(rx)
+        };
         Ok(Self {
             win: Window::new(data.compact)?,
             page: Page::Home,
@@ -203,6 +221,8 @@ impl App {
             zapret_note: None,
             task: None,
             session: None,
+            available_update: None,
+            update_rx,
             counts: ZERO.into(),
             dns_counts: ZERO_DNS.into(),
             rate: NO_RATE.into(),
@@ -245,6 +265,7 @@ impl App {
             }
             Page::Library=>"Выберите сервер. Для подписок при обновлении отправляется HWID этого ПК. Адреса консоли сохраняются.".into(),
             Page::Ping=>PING_HINT.into(),
+            Page::Guide=>self.available_update.as_ref().map(|u| format!("Доступно обновление PSVPN {}.", u.version)).unwrap_or_default(),
             _=>String::new(),
         };
         self.render(false);
@@ -314,10 +335,28 @@ impl App {
         w.enable(HELP, !busy);
         w.enable(COPY_DIAG, !busy);
         for id in [
-            CHOOSE, ADAPTER, MTU_MODE, SEARCH, LIST, REGION, ALIAS, SOURCE, PASTE, FILE, RETRY,
-            INSTALL, ELEVATE,
+            CHOOSE,
+            ADAPTER,
+            MTU_MODE,
+            SEARCH,
+            LIST,
+            REGION,
+            ALIAS,
+            SOURCE,
+            PASTE,
+            FILE,
+            RETRY,
+            INSTALL,
+            ELEVATE,
+            UPDATE,
+            CHECK_UPDATE,
         ] {
             w.enable(id, idle);
+        }
+        if let Some(info) = &self.available_update {
+            w.set(CHECK_UPDATE, &format!("Обновить до {}", info.version));
+        } else {
+            w.set(CHECK_UPDATE, "Проверить обновления");
         }
         for id in [SINGLE, PROBE, SELECT, STAR] {
             w.enable(id, idle && selected);
@@ -801,6 +840,14 @@ impl App {
                 }
             }
             (COPY_DIAG, BN_CLICKED) => self.copy_diagnostics(),
+            (UPDATE, BN_CLICKED) => self.start_update()?,
+            (CHECK_UPDATE, BN_CLICKED) => {
+                if self.available_update.is_some() {
+                    self.start_update()?;
+                } else {
+                    self.check_updates_manual();
+                }
+            }
             (PASTE, BN_CLICKED) => unsafe {
                 if IsClipboardFormatAvailable(CF_UNICODETEXT) == 0
                     && IsClipboardFormatAvailable(CF_TEXT) == 0
@@ -1206,6 +1253,63 @@ mod tests {
         app.admin_required = true;
         app.navigate(Page::Home);
         assert!(!app.win.get(ELEVATE).is_null() && !app.win.get(ACTION).is_null());
+        app.admin_required = false;
+        app.lans.push(Adapter {
+            id: String::new(),
+            name: "Ethernet".into(),
+            mtu: 1500,
+        });
+        app.available_update = Some(crate::updater::UpdateInfo {
+            version: "2.1.0".into(),
+            notes: "Тестовое обновление.".into(),
+            asset_name: "PSVPN-win-x64.zip".into(),
+            asset_url:
+                "https://github.com/Arseniy07955/psvpn/releases/download/v2.1.0/PSVPN-win-x64.zip"
+                    .into(),
+            asset_size: 1024,
+            asset_api_digest: None,
+            sha256_url:
+                "https://github.com/Arseniy07955/psvpn/releases/download/v2.1.0/PSVPN.sha256".into(),
+            html_url: "https://github.com/Arseniy07955/psvpn/releases/tag/v2.1.0".into(),
+            kind: crate::updater::InstallKind::Portable,
+        });
+        // When Zapret is selected without elevation, ELEVATE keeps priority on Home while Guide still offers Update.
+        if !gateway::is_elevated() {
+            app.navigate(Page::Home);
+            assert!(!app.win.get(ELEVATE).is_null());
+            app.navigate(Page::Guide);
+            assert_eq!(app.win.text(CHECK_UPDATE), "Обновить до 2.1.0");
+        }
+        // With a regular VPN/SOCKS5 profile selected, Home shows the Update button cleanly in both modes.
+        app.data.selected_link = Some(Row(0, 0).node(&app.data).link.clone());
+        app.data.compact = true;
+        app.navigate(Page::Home);
+        assert!(!app.win.get(UPDATE).is_null());
+        assert!(
+            app.win.extent <= app.win.height,
+            "compact home with update button overflow: {} > {}",
+            app.win.extent,
+            app.win.height
+        );
+        app.data.compact = false;
+        app.navigate(Page::Home);
+        unsafe {
+            MoveWindow(app.win.hwnd, 0, 0, full_width + 16, 660, 0);
+        }
+        app.win.size();
+        app.render(false);
+        assert!(!app.win.get(UPDATE).is_null());
+        assert!(
+            app.win.extent <= app.win.height,
+            "home with update button overflow: {} > {}",
+            app.win.extent,
+            app.win.height
+        );
+        app.navigate(Page::Guide);
+        assert_eq!(app.win.text(CHECK_UPDATE), "Обновить до 2.1.0");
+        app.available_update = None;
+        app.navigate(Page::Guide);
+        assert_eq!(app.win.text(CHECK_UPDATE), "Проверить обновления");
         app.read_only = true;
         let mut s = app.data.clone();
         s.groups.push(store::Group {

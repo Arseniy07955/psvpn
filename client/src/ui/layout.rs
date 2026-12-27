@@ -10,7 +10,13 @@ impl App {
                     .selected
                     .is_some_and(|r| r.node(&self.data).is_zapret())
                 && !gateway::is_elevated());
-        let extra = !self.driver || elevate || self.lans.is_empty();
+        let show_update =
+            self.available_update.is_some() && self.driver && !elevate && !self.lans.is_empty();
+        let extra = !self.driver || elevate || self.lans.is_empty() || show_update;
+        let update_label = self
+            .available_update
+            .as_ref()
+            .map(|u| format!("Обновить до {}", u.version));
         let mtu_index = self.mtu_index();
         let mtu = self.mtu_text();
         let route = self.home_choose_text();
@@ -34,6 +40,8 @@ impl App {
                 w.btn(ELEVATE, "Запустить от админа", [left, y + 52, span, 38]);
             } else if self.lans.is_empty() {
                 w.btn(RETRY, "Обновить адаптеры", [left, y + 52, span, 38]);
+            } else if let Some(label) = &update_label {
+                w.btn(UPDATE, label, [left, y + 52, span, 38]);
             }
         }
         let y = layout.controls;
@@ -173,6 +181,7 @@ impl App {
         let right = w.width - LEFT;
         let half = (span - 10) / 2;
         let ping_sub;
+        let guide_sub;
         let (title, subtitle) = match self.page {
             Page::Home => unreachable!(),
             Page::Library => ("Подключения", "Выберите сервер для консоли"),
@@ -190,7 +199,13 @@ impl App {
                 };
                 ("Пинг Fortnite", sub)
             }
-            Page::Guide => ("Как подключить", "PlayStation  /  Nintendo Switch"),
+            Page::Guide => {
+                guide_sub = format!(
+                    "PlayStation / Nintendo Switch  ·  v{}",
+                    crate::updater::CURRENT_VERSION
+                );
+                ("Как подключить", guide_sub.as_str())
+            }
         };
         w.label(TITLE, title, [88, 21, span - 185, 31], Title);
         w.label(100, subtitle, [88, 52, span - 180, 23], Body);
@@ -300,11 +315,22 @@ impl App {
                     ("4. Введите адреса с главного экрана","Сохраните старые настройки. Вручную задайте IP, маску, шлюз, оба DNS и MTU. Выключите прокси. Проверьте соединение и рост счётчиков UDP во время игры."),
                     ("После игры","Пока работает шлюз, оставьте ПК включённым. Для игры без ПК верните на консоли прежние настройки IP, DNS и MTU. При смене сервера адреса сохраняются."),
                 ].into_iter().enumerate(){
-                    let y=88+idx as i32*114;
+                    let y=88+idx as i32*106;
                     w.label(120+idx as i32,title,[LEFT,y,span,26],Heading);
-                    w.label(130+idx as i32,text,[LEFT,y+29,span,82],Body);
+                    w.label(130+idx as i32,text,[LEFT,y+29,span,76],Body);
                 }
-                w.btn(COPY_DIAG, "Скопировать диагностику", [LEFT, 662, span, 40]);
+                w.label(HINT, &self.message, [LEFT, 622, span, 32], Small);
+                let update_text = self
+                    .available_update
+                    .as_ref()
+                    .map(|u| format!("Обновить до {}", u.version))
+                    .unwrap_or_else(|| "Проверить обновления".into());
+                w.btn(CHECK_UPDATE, &update_text, [LEFT, 662, half, 40]);
+                w.btn(
+                    COPY_DIAG,
+                    "Скопировать диагностику",
+                    [right - half, 662, half, 40],
+                );
             }
         }
     }

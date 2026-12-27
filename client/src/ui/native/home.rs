@@ -406,6 +406,7 @@ pub(super) unsafe fn home_button(item: &DRAWITEMSTRUCT) {
     let (base, over, fg, glyph) = match id {
         ACTION if RUNNING.get() => (rgb(0x49283b), STOP, rgb(0xffbdc8), "\u{e7e8}"),
         ACTION | INSTALL | ELEVATE => (PRIMARY, rgb(0x3166ec), WHITE, "\u{e7e8}"),
+        UPDATE => (rgb(0x1b4252), rgb(0x235568), MINT, "\u{e896}"),
         CHOOSE => (FIELD, BUTTON, WHITE, ""),
         ADD => (bg, BUTTON, ACCENT, "\u{e710}"),
         PING => (bg, BUTTON, ACCENT, "\u{e9d9}"),
@@ -414,7 +415,7 @@ pub(super) unsafe fn home_button(item: &DRAWITEMSTRUCT) {
         SETTINGS => (FIELD, BUTTON, ACCENT, "\u{e76b}"),
         _ => (FIELD, BUTTON, WHITE, ""),
     };
-    let face = if matches!(id, ACTION | CHOOSE | INSTALL | RETRY | ELEVATE) {
+    let face = if matches!(id, ACTION | CHOOSE | INSTALL | RETRY | ELEVATE | UPDATE) {
         Font::Bold
     } else {
         Font::Small

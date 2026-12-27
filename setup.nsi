@@ -14,6 +14,7 @@ CRCCheck force
 !include "${STAGE}\payload.nsh"
 Var ResultText
 Var Portable
+Var Update
 
 Name "PSVPN"
 OutFile "${STAGE}\PSVPN-Setup.exe"
@@ -71,11 +72,34 @@ Function .onInit
     Abort
   ${EndIf}
   SetRegView 64
+  ; /S /UPDATE waits for PSVPN to exit, updates in place, skips driver setup and relaunches.
   ; /S /PORTABLE /D=... only extracts and verifies. No shortcuts, registry or driver.
   ${GetParameters} $0
   ClearErrors
+  ${GetOptions} $0 "/UPDATE" $1
+  ${IfNot} ${Errors}
+    StrCpy $Update 1
+  ${EndIf}
+  ClearErrors
   ${GetOptions} $0 "/PORTABLE" $1
   ${If} ${Silent}
+    ${If} $Update == 1
+      StrCpy $INSTDIR "$LOCALAPPDATA\Programs\PSVPN"
+      StrCpy $2 0
+      wait_close:
+        System::Call 'kernel32::OpenMutexW(i 0x100000,i 0,w "Local\ConsoleGateway.Single.10-6-0-2")p.r0'
+        ${If} $0 P<> 0
+          System::Call 'kernel32::CloseHandle(p r0)'
+          IntOp $2 $2 + 1
+          ${If} $2 >= 50
+            SetErrorLevel 10
+            Abort
+          ${EndIf}
+          Sleep 200
+          Goto wait_close
+        ${EndIf}
+      Return
+    ${EndIf}
     ${IfNot} ${Errors}
     ${AndIf} $INSTDIR != "$LOCALAPPDATA\Programs\PSVPN"
       StrCpy $Portable 1
@@ -170,6 +194,10 @@ Section "PSVPN"
     Abort
   ${EndIf}
   CreateShortcut "$SMPROGRAMS\PSVPN.lnk" "$INSTDIR\PSVPN.exe"
+  ${If} $Update == 1
+    Exec '"$INSTDIR\PSVPN.exe" --updated'
+    Return
+  ${EndIf}
   StrCpy $ResultText 'Подключите ПК и консоль к одному роутеру. Нажмите «Добавить» и вставьте подписку или ключ. Подсказки есть в разделе «Справка».'
   DetailPrint "Проверка Npcap. Если драйвера нет, подтвердите загрузку и пройдите мастер Npcap."
   ClearErrors
