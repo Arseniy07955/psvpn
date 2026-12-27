@@ -170,7 +170,7 @@ impl Bundle {
             .creation_flags(CREATE_NO_WINDOW)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .env_remove("LUA_INIT")
             .env_remove("LUA_PATH")
             .env_remove("LUA_CPATH")
@@ -180,8 +180,84 @@ impl Bundle {
     }
 }
 
+fn sc_output(args: &[&str]) -> Option<(bool, String)> {
+    let output = Command::new("sc.exe")
+        .args(args)
+        .creation_flags(CREATE_NO_WINDOW)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    Some((
+        output.status.success(),
+        String::from_utf8_lossy(&output.stdout).into_owned(),
+    ))
+}
+
+fn service_state_code(query_output: &str) -> Option<u32> {
+    query_output.lines().find_map(|line| {
+        let trimmed = line.trim();
+        let (_, rest) = trimmed.split_once(':')?;
+        let token = rest.split_whitespace().next()?;
+        if token.bytes().all(|b| b.is_ascii_digit()) {
+            token.parse().ok()
+        } else {
+            None
+        }
+    })
+}
+
+pub(super) fn check_bfe_running() -> Result<(), String> {
+    let Some((ok, out)) = sc_output(&["query", "BFE"]) else {
+        return Ok(());
+    };
+    if !ok || service_state_code(&out) != Some(4) {
+        return Err(
+            "Служба BFE (Base Filtering Engine) отключена или остановлена. Для работы WinDivert выполните от администратора: Set-Service BFE -StartupType Automatic; Start-Service BFE.".into(),
+        );
+    }
+    Ok(())
+}
+
+fn is_psvpn_windivert_path(qc_output: &str, only_if_missing_or_dir: Option<&Path>) -> bool {
+    let Some(path_str) = qc_output.lines().find_map(|line| {
+        let (_, rest) = line.split_once(':')?;
+        let val = rest.trim().trim_matches('"');
+        let lower = val.to_ascii_lowercase();
+        if lower.contains("psvpn-flowseal-") && lower.ends_with("windivert64.sys") {
+            Some(val)
+        } else {
+            None
+        }
+    }) else {
+        return false;
+    };
+    let sys_path = Path::new(path_str);
+    match only_if_missing_or_dir {
+        Some(dir) => sys_path.parent() == Some(dir) || !sys_path.exists(),
+        None => !sys_path.exists(),
+    }
+}
+
+pub(super) fn cleanup_psvpn_windivert(dir: Option<&Path>) {
+    let Some((true, query)) = sc_output(&["query", "WinDivert"]) else {
+        return;
+    };
+    if service_state_code(&query) != Some(1) {
+        return;
+    }
+    let Some((true, qc)) = sc_output(&["qc", "WinDivert"]) else {
+        return;
+    };
+    if is_psvpn_windivert_path(&qc, dir) {
+        let _ = sc_output(&["delete", "WinDivert"]);
+    }
+}
+
 impl Drop for Bundle {
     fn drop(&mut self) {
+        cleanup_psvpn_windivert(Some(&self.dir));
         self.locked.clear();
         for attempt in 0..4 {
             if fs::remove_dir_all(&self.dir).is_ok() || !self.dir.exists() {
@@ -201,6 +277,22 @@ mod tests {
     #[test]
     fn untrusted_archive_is_rejected_before_extraction() {
         assert!(Bundle::extract(&std::env::temp_dir(), b"invalid").is_err());
+    }
+
+    #[test]
+    fn detects_only_psvpn_windivert_service_paths() {
+        assert_eq!(
+            service_state_code("        STATE              : 4  RUNNING\r\n"),
+            Some(4)
+        );
+        assert_eq!(
+            service_state_code("        STATE              : 1  STOPPED\r\n"),
+            Some(1)
+        );
+        let psvpn_qc = "        BINARY_PATH_NAME   : C:\\Program Files\\PSVPN-Flowseal-000000000000000000000000\\WinDivert64.sys\r\n";
+        assert!(is_psvpn_windivert_path(psvpn_qc, None));
+        let other_qc = "        BINARY_PATH_NAME   : C:\\Tools\\zapret\\bin\\WinDivert64.sys\r\n";
+        assert!(!is_psvpn_windivert_path(other_qc, None));
     }
 
     #[test]

@@ -220,6 +220,26 @@ impl Strategy {
     }
 }
 
+fn format_launch_error(exit: Option<i32>, stderr: &str) -> String {
+    let clean: String = stderr
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let snippet: String = clean
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(120)
+        .collect();
+    match (exit, snippet.is_empty()) {
+        (Some(code), false) => format!("{FAILED} (код {code}: {snippet})"),
+        (Some(code), true) => format!("{FAILED} (код {code})"),
+        (None, false) => format!("{FAILED} ({snippet})"),
+        (None, true) => FAILED.into(),
+    }
+}
+
 fn launch(
     bundle: &Bundle,
     strategy: Strategy,
@@ -235,6 +255,13 @@ fn launch(
     cmd.args(strategy.args(ports, game));
     let mut child = ChildProcess::spawn(cmd, FAILED)?;
     let mut stdout = BufReader::new(child.child.stdout.take().ok_or(FAILED)?);
+    let stderr_handle = child.child.stderr.take().map(|err| {
+        std::thread::Builder::new().spawn(move || {
+            let mut buf = Vec::new();
+            let _ = err.take(2048).read_to_end(&mut buf);
+            String::from_utf8_lossy(&buf).into_owned()
+        })
+    });
     let (tx, rx) = mpsc::channel();
     std::thread::Builder::new()
         .spawn(move || {
@@ -249,15 +276,34 @@ fn launch(
             }
         })
         .map_err(|_| FAILED)?;
-    let deadline = Instant::now() + Duration::from_secs(6);
+    let deadline = Instant::now() + Duration::from_secs(8);
     loop {
         check_cancel(cancel)?;
-        if child.exited() || Instant::now() >= deadline {
-            return Err(FAILED.into());
+        let timed_out = Instant::now() >= deadline;
+        if child.exited() || timed_out {
+            if timed_out {
+                let _ = child.child.kill();
+                let _ = child.child.wait();
+            }
+            let code = child.child.try_wait().ok().flatten().and_then(|s| s.code());
+            let stderr = stderr_handle
+                .and_then(|r| r.ok())
+                .and_then(|j| j.join().ok())
+                .unwrap_or_default();
+            return Err(format_launch_error(code, &stderr));
         }
         match rx.recv_timeout(Duration::from_millis(50)) {
             Ok(()) => break,
-            Err(mpsc::RecvTimeoutError::Disconnected) => return Err(FAILED.into()),
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                let _ = child.child.kill();
+                let _ = child.child.wait();
+                let code = child.child.try_wait().ok().flatten().and_then(|s| s.code());
+                let stderr = stderr_handle
+                    .and_then(|r| r.ok())
+                    .and_then(|j| j.join().ok())
+                    .unwrap_or_default();
+                return Err(format_launch_error(code, &stderr));
+            }
             Err(_) => (),
         }
     }
@@ -360,6 +406,8 @@ impl Route {
                 checks.summary_with_udp("системный", target.is_some()),
             )
         } else {
+            bundle::check_bfe_running()?;
+            bundle::cleanup_psvpn_windivert(None);
             let bundle = Bundle::load(cancel, progress)?;
             let Preset { strategy, game } = options.baseline();
             let mut active = None;
