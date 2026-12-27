@@ -332,8 +332,8 @@ impl App {
     fn stop_gateway(&mut self) {
         self.session = None;
         self.status = "Шлюз выключен".into();
-        self.rate.clear();
-        self.win.set(RATE, "");
+        self.rate = NO_RATE.into();
+        self.win.set(RATE, NO_RATE);
         self.controls();
     }
 
@@ -369,10 +369,10 @@ impl App {
         });
         self.counts = ZERO.into();
         self.dns_counts = ZERO_DNS.into();
-        self.rate.clear();
+        self.rate = NO_RATE.into();
         self.win.set(COUNTS, ZERO);
         self.win.set(DNS_COUNTS, ZERO_DNS);
-        self.win.set(RATE, "");
+        self.win.set(RATE, NO_RATE);
         self.status = "Проверка подключения".into();
         self.spawn(
             "Проверяем адаптер и ответ DNS по UDP через выбранный сервер.",
@@ -609,11 +609,19 @@ impl App {
         if let Some(session) = &mut self.session {
             match session.poll() {
                 Ok(s) => {
-                    self.status = s.status;
-                    self.counts = format!("UDP   ↑  {}     ↓  {}", s.sent, s.received);
-                    self.dns_counts = format!("Ответы DNS   {} / {}", s.replies, s.queries);
+                    self.status = if s.status == "Консоль обнаружена"
+                        && s.replies > 0
+                        && s.sent == 0
+                        && s.received == 0
+                    {
+                        "Есть ответы DNS".into()
+                    } else {
+                        s.status
+                    };
+                    self.counts = format!("UDP  ↑ {}  ↓ {}", s.sent, s.received);
+                    self.dns_counts = format!("DNS  {} / {}", s.replies, s.queries);
                     self.rate = format!(
-                        "↑ {}   ↓ {}   ·   UDP {} / {} п/с",
+                        "↑ {}  ↓ {}  ·  UDP {}/{} п/с",
                         gateway::format_rate(s.tx_bps),
                         gateway::format_rate(s.rx_bps),
                         s.tx_pps,
@@ -622,11 +630,16 @@ impl App {
                     self.win.set(COUNTS, &self.counts);
                     self.win.set(DNS_COUNTS, &self.dns_counts);
                     self.win.set(RATE, &self.rate);
-                    self.win.set(STATUS, &self.status);
+                    self.win.status(&self.status);
                     let hint = if let Some(summary) = session.summary() {
                         summary
                     } else if self.status == "Есть обмен UDP в обе стороны" {
                         "Оставьте компьютер включённым во время игры.".into()
+                    } else if self.status == "Есть ответы DNS" {
+                        "Игровых пакетов UDP пока нет. Войдите в матч на консоли.".into()
+                    } else if self.status == "Консоль отправляет UDP" {
+                        "Пакеты уходят. Если ответов нет, проверьте поддержку UDP на сервере."
+                            .into()
                     } else {
                         "Проверьте IP и DNS на консоли. Запустите тест соединения или войдите в матч.".into()
                     };
@@ -637,12 +650,12 @@ impl App {
                 Err(error) => {
                     self.session = None;
                     self.status = "Шлюз остановлен".into();
-                    self.rate.clear();
+                    self.rate = NO_RATE.into();
                     if self.page != Page::Home {
                         self.navigate(Page::Home);
                         self.status = "Шлюз остановлен".into();
                     }
-                    self.win.set(RATE, "");
+                    self.win.set(RATE, NO_RATE);
                     self.hint(error, true);
                     self.controls();
                 }

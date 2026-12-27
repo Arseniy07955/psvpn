@@ -93,6 +93,7 @@ pub fn initial() -> Result<Store, String> {
         }],
         adapter_id: None,
         mtu_override: None,
+        compact: false,
         favorites: vec![],
         zapret: None,
     })

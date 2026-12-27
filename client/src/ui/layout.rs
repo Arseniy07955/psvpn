@@ -2,6 +2,126 @@ use super::*;
 use native::Font::*;
 
 impl App {
+    fn home(&mut self) {
+        let compact = self.data.compact;
+        let elevate = self.admin_required
+            || (!self.lans.is_empty()
+                && self
+                    .selected
+                    .is_some_and(|r| r.node(&self.data).is_zapret())
+                && !gateway::is_elevated());
+        let extra = !self.driver || elevate || self.lans.is_empty();
+        let mtu_index = self.mtu_index();
+        let mtu = self.mtu_text();
+        let route = self.home_choose_text();
+        let w = &mut self.win;
+        let layout = w.home_layout(compact, extra, &self.message);
+        let left = layout.pad;
+        let span = layout.pilot - 2 * left;
+        let right = left + span;
+        let y = layout.action;
+        w.label(TITLE, "PSVPN", [left + 43, 17, span - 158, 32], Brand);
+        w.btn(PING, "Пинг Fortnite", [right - 116, 17, 116, 34]);
+        w.label(STATUS, "", [left + 18, 144, span - 18, 31], Heading);
+        w.status(&self.status);
+        w.label(HINT, &self.message, [left, 180, span, y - 192], Small);
+        if !self.driver {
+            w.btn(INSTALL, "Установить Npcap", [left, y, span, 44]);
+            w.btn(RETRY, "Проверить снова", [left, y + 52, span, 38]);
+        } else {
+            w.btn(ACTION, "Запустить шлюз", [left, y, span, 44]);
+            if elevate {
+                w.btn(ELEVATE, "Запустить от админа", [left, y + 52, span, 38]);
+            } else if self.lans.is_empty() {
+                w.btn(RETRY, "Обновить адаптеры", [left, y + 52, span, 38]);
+            }
+        }
+        let y = layout.controls;
+        w.label(101, "Подключение", [left, y, span - 100, 30], Small);
+        w.btn(ADD, "Добавить", [right - 100, y, 100, 30]);
+        w.btn(CHOOSE, &route, [left, y + 34, span, 42]);
+        let mtu_width = (span * 2 / 5).clamp(86, 120);
+        let adapter_width = span - mtu_width - 10;
+        w.label(102, "Адаптер ПК", [left, y + 87, adapter_width, 21], Small);
+        w.label(
+            103,
+            "MTU",
+            [right - mtu_width, y + 87, mtu_width, 21],
+            Small,
+        );
+        w.combo(
+            ADAPTER,
+            [left, y + 113, adapter_width, 240],
+            self.lans.iter().map(|a| a.name.clone()),
+            self.lan,
+        );
+        let items = std::iter::once("Авто".to_owned())
+            .chain(gateway::MTU_CHOICES.iter().map(u32::to_string));
+        w.combo(
+            MTU_MODE,
+            [right - mtu_width, y + 113, mtu_width, 180],
+            items,
+            mtu_index,
+        );
+        let toggle = if compact {
+            "Показать настройки"
+        } else {
+            "Скрыть настройки"
+        };
+        w.btn(
+            SETTINGS,
+            toggle,
+            [left, y + 173, span - if compact { 96 } else { 0 }, 36],
+        );
+        if compact {
+            w.btn(HELP, "Справка", [right - 92, y + 173, 92, 36]);
+        } else {
+            let (x, top, width) = layout.console();
+            w.label(
+                200,
+                "Настройки консоли",
+                [x, top + 17, width - 94, 32],
+                Heading,
+            );
+            w.btn(HELP, "Справка", [x + width - 92, top + 17, 92, 34]);
+            w.label(CONSOLE_HINT, COPY_HINT, [x, top + 56, width, 42], Small);
+            let row = layout.row_height();
+            for (i, (id, text)) in [
+                (IP, "IP-адрес\t10.6.0.1"),
+                (MASK, "Маска подсети\t255.255.255.0"),
+                (GATEWAY, "Основной шлюз\t10.6.0.2"),
+                (DNS, "Основной DNS\t10.6.1.53"),
+                (ALT_DNS, "Второй DNS\t10.6.1.54"),
+                (MTU, mtu.as_str()),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                w.btn(id, text, [x, top + 102 + row * i as i32, width, row]);
+            }
+            let y = top + 102 + row * 6 + (row - 28) / 2;
+            w.label(209, "Прокси-сервер", [x + 4, y, width - 151, 28], Small);
+            w.label(210, "Не использовать", [x + width - 146, y, 142, 28], Bold);
+        }
+        let (x, _, width) = layout.console();
+        let x = x + 10;
+        let width = width - 20;
+        let dns = (width * 2 / 5).min(158);
+        w.label(
+            COUNTS,
+            &self.counts,
+            [x, layout.meters + 7, width - dns, 24],
+            Meter,
+        );
+        w.label(
+            DNS_COUNTS,
+            &self.dns_counts,
+            [x + width - dns, layout.meters + 7, dns, 24],
+            Meter,
+        );
+        w.label(RATE, &self.rate, [x, layout.meters + 32, width, 22], Small);
+    }
+
     pub(super) fn render(&mut self, resize: bool) {
         let focus = if resize {
             unsafe { GetDlgCtrlID(GetFocus()) }
@@ -13,25 +133,48 @@ impl App {
         } else {
             None
         };
-        let mtu_index = self.mtu_index();
-        let mtu_text = self.mtu_text();
-        let choose_text = self.home_choose_text();
+        let mode = match self.page {
+            Page::Home if self.data.compact => Mode::Compact,
+            Page::Home => Mode::Full,
+            _ => Mode::Tool,
+        };
+        self.win.clear(mode);
+        if self.page == Page::Home {
+            self.home();
+        } else {
+            self.tool_page(old);
+        }
+        if matches!(self.page, Page::Ping | Page::Library) {
+            self.populate(self.selected);
+        }
+        self.controls();
+        let id = if focus != 0 && !self.win.get(focus).is_null() {
+            focus
+        } else {
+            match self.page {
+                Page::Home if self.session.is_some() || self.task.is_some() => ACTION,
+                Page::Home => CHOOSE,
+                Page::Library => SEARCH,
+                Page::Add => SOURCE,
+                Page::Guide => BACK,
+                Page::Ping => REGION,
+            }
+        };
+        self.win.focus(id);
+        if resize {
+            self.win.reveal();
+        }
+    }
+
+    fn tool_page(&mut self, old: Option<(String, String, u8)>) {
         let sub_count = self.sub_count();
         let w = &mut self.win;
-        w.clear(
-            self.page == Page::Home,
-            if self.page == Page::Home && !self.driver {
-                796
-            } else {
-                HEIGHT
-            },
-        );
         let span = w.width - 2 * LEFT;
         let right = w.width - LEFT;
         let half = (span - 10) / 2;
         let ping_sub;
         let (title, subtitle) = match self.page {
-            Page::Home => ("Шлюз для консоли", "PlayStation  /  Nintendo Switch"),
+            Page::Home => unreachable!(),
             Page::Library => ("Подключения", "Выберите сервер для консоли"),
             Page::Add => ("Добавить", "Подписка, ключ или JSON"),
             Page::Ping => {
@@ -51,100 +194,17 @@ impl App {
         };
         w.label(TITLE, title, [88, 21, span - 185, 31], Title);
         w.label(100, subtitle, [88, 52, span - 180, 23], Body);
-        if self.page == Page::Home {
-            w.btn(HELP, "Справка", [right - 105, 28, 105, 38]);
-        } else {
-            w.btn(
-                BACK,
-                if self.task.is_some() {
-                    "Отменить"
-                } else {
-                    "Назад"
-                },
-                [right - 106, 28, 106, 38],
-            );
-        }
+        w.btn(
+            BACK,
+            if self.task.is_some() {
+                "Отменить"
+            } else {
+                "Назад"
+            },
+            [right - 106, 28, 106, 38],
+        );
         match self.page {
-            Page::Home => {
-                w.label(101, "Подключение для консоли", [LEFT, 86, span, 22], Body);
-                w.btn(CHOOSE, &choose_text, [LEFT, 113, span - 122, 42]);
-                w.btn(ADD, "Добавить", [right - 112, 113, 112, 42]);
-                w.label(102, "Адаптер ПК", [LEFT, 166, span - 252, 22], Body);
-                w.label(103, "MTU", [right - 242, 166, 92, 22], Body);
-                w.combo(
-                    ADAPTER,
-                    [LEFT, 193, span - 252, 240],
-                    self.lans.iter().map(|a| a.name.clone()),
-                    self.lan,
-                );
-                let mtu_items = std::iter::once("Авто".to_owned())
-                    .chain(gateway::MTU_CHOICES.iter().map(u32::to_string));
-                w.combo(MTU_MODE, [right - 242, 193, 92, 180], mtu_items, mtu_index);
-                w.btn(PING, "Пинг Fortnite", [right - 140, 191, 140, 38]);
-                w.label(
-                    200,
-                    "Настройки на консоли",
-                    [46, 260, span - 40, 26],
-                    Heading,
-                );
-                w.label(
-                    201,
-                    "Укажите IP и DNS вручную. Клик копирует.",
-                    [46, 288, span - 40, 24],
-                    Body,
-                );
-                let col = (span - 40) / 2;
-                for (i, (name, value)) in [
-                    ("IP-адрес консоли", "10.6.0.1"),
-                    ("Основной шлюз", "10.6.0.2"),
-                    ("Маска подсети", "255.255.255.0"),
-                    ("Основной DNS", "10.6.1.53"),
-                ]
-                .into_iter()
-                .enumerate()
-                {
-                    let i = i as i32;
-                    let x = 46 + col * (i % 2);
-                    let y = 324 + (i / 2) * 62;
-                    w.label(202 + 2 * i, name, [x, y, col - 4, 22], Body);
-                    w.label(203 + 2 * i, value, [x, y + 21, col - 4, 30], Ip);
-                }
-                w.label(210, "Второй DNS: 10.6.1.54", [46, 466, col - 36, 25], Body);
-                w.label(MTU, &mtu_text, [46 + col - 36, 466, col + 36, 25], Body);
-                w.label(COUNTS, &self.counts, [LEFT, 514, span - 190, 26], Bold);
-                w.label(
-                    DNS_COUNTS,
-                    &self.dns_counts,
-                    [right - 185, 514, 185, 26],
-                    Bold,
-                );
-                w.label(RATE, &self.rate, [LEFT, 540, span, 22], Body);
-                if !self.driver {
-                    w.btn(INSTALL, "Установить Npcap", [LEFT, 568, half, 44]);
-                    w.btn(RETRY, "Проверить снова", [right - half, 568, half, 44]);
-                } else if self.admin_required
-                    || (!self.lans.is_empty()
-                        && self
-                            .selected
-                            .is_some_and(|r| r.node(&self.data).is_zapret())
-                        && !gateway::is_elevated())
-                {
-                    w.btn(ELEVATE, "Запустить от админа", [LEFT, 568, half, 44]);
-                    w.btn(ACTION, "Запустить шлюз", [right - half, 568, half, 44]);
-                } else if self.lans.is_empty() {
-                    w.btn(RETRY, "Обновить адаптеры", [LEFT, 568, half, 44]);
-                    w.btn(ACTION, "Запустить шлюз", [right - half, 568, half, 44]);
-                } else {
-                    w.btn(ACTION, "Запустить шлюз", [LEFT, 568, span, 44]);
-                }
-                w.label(STATUS, &self.status, [LEFT, 624, span, 28], Heading);
-                w.label(
-                    HINT,
-                    &self.message,
-                    [LEFT, 656, span, if self.driver { 82 } else { 110 }],
-                    Body,
-                );
-            }
+            Page::Home => unreachable!(),
             Page::Library => {
                 let third = (span - 20) / 3;
                 w.label(
@@ -246,25 +306,6 @@ impl App {
                 }
                 w.btn(COPY_DIAG, "Скопировать диагностику", [LEFT, 662, span, 40]);
             }
-        }
-        if matches!(self.page, Page::Ping | Page::Library) {
-            self.populate(self.selected);
-        }
-        self.controls();
-        let id = if focus != 0 && !self.win.get(focus).is_null() {
-            focus
-        } else {
-            match self.page {
-                Page::Home => CHOOSE,
-                Page::Library => SEARCH,
-                Page::Add => SOURCE,
-                Page::Guide => BACK,
-                Page::Ping => REGION,
-            }
-        };
-        self.win.focus(id);
-        if resize {
-            self.win.reveal();
         }
     }
 }

@@ -50,8 +50,22 @@ const REFRESH_ALL: i32 = 38;
 const ELEVATE: i32 = 47;
 const TUNE: i32 = 48;
 const RESTORE: i32 = 49;
+const SETTINGS: i32 = 50;
+const CONSOLE_HINT: i32 = 201;
+const COPY_HINT: &str = "Введите IP и DNS вручную. Клик по строке копирует значение.";
+const IP: i32 = 203;
+const MASK: i32 = 204;
+const GATEWAY: i32 = 205;
+const DNS: i32 = 206;
+const ALT_DNS: i32 = 207;
+const MTU: i32 = 208;
+fn is_setting(id: i32) -> bool {
+    (IP..=MTU).contains(&id)
+}
 fn is_button(id: i32) -> bool {
-    (HELP..=COPY_DIAG).contains(&id) || matches!(id, REFRESH_ALL | ELEVATE | TUNE | RESTORE)
+    (HELP..=COPY_DIAG).contains(&id)
+        || matches!(id, REFRESH_ALL | ELEVATE | TUNE | RESTORE | SETTINGS)
+        || is_setting(id)
 }
 fn normalize_crlf(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
@@ -85,9 +99,9 @@ const COUNTS: i32 = 43;
 const DETAIL: i32 = 44;
 const DNS_COUNTS: i32 = 45;
 const RATE: i32 = 46;
-const MTU: i32 = 212;
-const ZERO: &str = "UDP   ↑  0     ↓  0";
-const ZERO_DNS: &str = "Ответы DNS   0 / 0";
+const ZERO: &str = "UDP  ↑ 0  ↓ 0";
+const ZERO_DNS: &str = "DNS  0 / 0";
+const NO_RATE: &str = "Скорость: —";
 const PING_HINT: &str = "«Подобрать Zapret» проверит сервисы и дважды сравнит обычный и щадящий UDP. Для подбора нужны права администратора. Пинг в матче может отличаться.";
 const RESTARTING: &str = "Перезапускаем PSVPN от имени администратора…";
 
@@ -169,7 +183,7 @@ impl App {
         let selected = active(&data);
         let region = data.zapret.map_or(0, |z| z.region);
         Ok(Self {
-            win: Window::new()?,
+            win: Window::new(data.compact)?,
             page: Page::Home,
             back: Page::Home,
             data,
@@ -191,7 +205,7 @@ impl App {
             session: None,
             counts: ZERO.into(),
             dns_counts: ZERO_DNS.into(),
-            rate: String::new(),
+            rate: NO_RATE.into(),
             status: String::new(),
             message: String::new(),
             alert: false,
@@ -238,11 +252,14 @@ impl App {
     fn hint(&mut self, msg: impl Into<String>, alert: bool) {
         self.message = msg.into();
         self.alert = alert;
+        if self.page == Page::Home && self.win.hint_needs_layout(&self.message) {
+            self.render(true);
+        }
         self.win.set(HINT, &self.message);
-        self.win.set(STATUS, &self.status);
+        self.win.status(&self.status);
         self.win.colors(self.session.is_some(), alert);
         if alert {
-            self.win.scroll(HEIGHT);
+            self.win.reveal_control(HINT);
         }
     }
     pub(super) fn home_choose_text(&self) -> String {
@@ -270,9 +287,7 @@ impl App {
         (gateway::recommended_mtu(base_mtu, protocol), true)
     }
     fn mtu_text(&self) -> String {
-        let (mtu, auto) = self.current_mtu();
-        let mode = if auto { "авто" } else { "ручн." };
-        format!("MTU: {mtu} ({mode}) · Прокси: выкл.")
+        format!("MTU\t{}", self.current_mtu().0)
     }
     fn mtu_index(&self) -> usize {
         self.data
@@ -600,7 +615,7 @@ impl App {
             if self.status.is_empty() { "выключен" } else { &self.status },
             self.counts,
             self.dns_counts,
-            if self.rate.is_empty() { "Скорость: —" } else { &self.rate },
+            self.rate,
         );
         if let Some(details) = self.session.as_ref().and_then(Session::zapret_diagnostics) {
             report.push_str("\r\n");
@@ -662,6 +677,28 @@ impl App {
         if self.win.get(id).is_null() {
             return Ok(());
         }
+        // Changing the view must not restart or cancel a running gateway.
+        if self.page == Page::Home && id == SETTINGS && code == BN_CLICKED {
+            self.data.compact = !self.data.compact;
+            self.render(false);
+            self.win.focus(SETTINGS);
+            self.win.reveal();
+            if !self.read_only {
+                store::save(&self.data)?;
+            }
+            return Ok(());
+        }
+        if self.page == Page::Home && is_setting(id) && code == BN_CLICKED {
+            if let Some((_, val)) = self.win.text(id).split_once('\t') {
+                let feedback = if self.win.copy_text(val) {
+                    format!("Скопировано: {val}")
+                } else {
+                    "Не удалось скопировать значение. Повторите попытку.".into()
+                };
+                self.win.copy_feedback(&feedback);
+            }
+            return Ok(());
+        }
         if self.task.is_some() {
             if code == BN_CLICKED && matches!(id, ACTION | BACK | COMPARE) {
                 self.cancel();
@@ -672,7 +709,7 @@ impl App {
             return self.retry_game();
         }
         if self.session.is_some()
-            && !matches!(id, ACTION | HELP | COPY_DIAG | 203 | 205 | 207 | 209)
+            && !matches!(id, ACTION | HELP | COPY_DIAG)
             && !(id == BACK && self.page == Page::Guide)
         {
             return Ok(());
@@ -764,12 +801,6 @@ impl App {
                 }
             }
             (COPY_DIAG, BN_CLICKED) => self.copy_diagnostics(),
-            (203 | 205 | 207 | 209, 0) => {
-                let val = self.win.text(id);
-                if !val.is_empty() && self.win.copy_text(&val) {
-                    self.hint(format!("Скопировано: {val}"), false);
-                }
-            }
             (PASTE, BN_CLICKED) => unsafe {
                 if IsClipboardFormatAvailable(CF_UNICODETEXT) == 0
                     && IsClipboardFormatAvailable(CF_TEXT) == 0
@@ -976,11 +1007,57 @@ mod tests {
             name: "Ethernet".into(),
             mtu: 1500,
         });
-        for width in [610, 474] {
-            unsafe {
-                MoveWindow(app.win.hwnd, 0, 0, width + 16, 795, 0);
+        app.navigate(Page::Home);
+        let full_width = app.win.width;
+        assert_eq!(app.win.text(SETTINGS), "Скрыть настройки");
+        assert_eq!(app.win.text(ALT_DNS), "Второй DNS\t10.6.1.54");
+        if let Some(dir) = std::env::var_os("PSVPN_RENDER_TEST") {
+            app.win
+                .preview(&std::path::PathBuf::from(dir).join("panel.ppm"));
+        }
+        // Exercise the same command path as a click without writing user profiles.
+        app.read_only = true;
+        app.win.send(MTU_MODE, CB_SETCURSEL, 2, 0);
+        app.command(MTU_MODE, CBN_SELCHANGE).unwrap();
+        assert_eq!(app.win.text(MTU), "MTU\t1360");
+        app.status = "Есть обмен UDP в обе стороны".into();
+        app.counts = "UDP  ↑ 12438  ↓ 15262".into();
+        app.dns_counts = "DNS  46 / 46".into();
+        app.rate = "↑ 64 Кбит/с   ↓ 1.3 Мбит/с   ·   UDP 18 / 36 п/с".into();
+        app.message = "Оставьте компьютер включённым во время игры.".into();
+        app.command(SETTINGS, BN_CLICKED).unwrap();
+        let compact_width = app.win.width;
+        assert!(app.data.compact && compact_width < full_width);
+        assert!(app.win.get(IP).is_null());
+        assert_eq!(app.win.text(SETTINGS), "Показать настройки");
+        assert_eq!(app.win.text(STATUS), "UDP в обе стороны");
+        assert_eq!(app.win.text(COUNTS), app.counts);
+        assert_eq!(app.win.text(DNS_COUNTS), app.dns_counts);
+        assert_eq!(app.win.text(RATE), app.rate);
+        assert_eq!(app.win.text(ADAPTER), "Ethernet");
+        if let Some(dir) = std::env::var_os("PSVPN_RENDER_TEST") {
+            app.win.colors(true, false);
+            app.win.set(ACTION, "Остановить шлюз");
+            for id in [ADAPTER, MTU_MODE, CHOOSE, ADD, PING] {
+                app.win.enable(id, false);
             }
-            app.win.size();
+            app.win
+                .preview(&std::path::PathBuf::from(dir).join("compact.ppm"));
+        }
+        app.command(HELP, BN_CLICKED).unwrap();
+        assert!(app.page == Page::Guide && app.win.width > compact_width);
+        app.command(BACK, BN_CLICKED).unwrap();
+        assert_eq!(app.win.width, compact_width);
+        app.command(SETTINGS, BN_CLICKED).unwrap();
+        assert_eq!(app.win.width, full_width);
+        assert_eq!(app.win.text(MTU), "MTU\t1360");
+        assert!(!app.data.compact);
+        app.counts = ZERO.into();
+        app.dns_counts = ZERO_DNS.into();
+        app.rate = NO_RATE.into();
+        app.read_only = false;
+        app.data.mtu_override = None;
+        for width in [610, 474] {
             for (page, name) in [
                 (Page::Home, "home"),
                 (Page::Library, "library"),
@@ -989,6 +1066,11 @@ mod tests {
                 (Page::Guide, "guide"),
             ] {
                 app.navigate(page);
+                unsafe {
+                    MoveWindow(app.win.hwnd, 0, 0, width + 16, 795, 0);
+                }
+                app.win.size();
+                app.render(true);
                 assert!(app.win.valid());
                 if page == Page::Home {
                     assert_eq!(app.win.send(ADAPTER, CB_GETCURSEL, 0, 0), 0);

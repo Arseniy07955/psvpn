@@ -1,5 +1,8 @@
 //! Native controls keep keyboard navigation, clipboard handling and accessibility in Windows.
+mod home;
 use super::*;
+pub(super) use home::Mode;
+use home::*;
 use std::{
     cell::{Cell, RefCell},
     collections::VecDeque,
@@ -18,7 +21,9 @@ use windows_sys::Win32::{
     },
     UI::{
         Controls::{Dialogs::*, *},
-        HiDpi::{GetDpiForSystem, GetDpiForWindow},
+        HiDpi::{
+            AdjustWindowRectExForDpi, GetDpiForSystem, GetDpiForWindow, GetSystemMetricsForDpi,
+        },
     },
 };
 
@@ -42,9 +47,6 @@ unsafe fn apply_theme(hwnd: HWND, theme: *const u16) {
 
 fn is_combo(id: i32) -> bool {
     matches!(id, ADAPTER | UA | REGION | MTU_MODE)
-}
-fn is_copy_ip(id: i32) -> bool {
-    matches!(id, 203 | 205 | 207 | 209)
 }
 fn is_interactive(id: i32) -> bool {
     is_button(id) || is_combo(id)
@@ -82,6 +84,7 @@ pub const WIDTH: i32 = 610;
 pub const HEIGHT: i32 = 748;
 pub const LEFT: i32 = 26;
 const STYLE: u32 = WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN | WS_VSCROLL;
+const COPY_TIMER: usize = 2;
 
 #[derive(Clone, Copy)]
 pub enum Event {
@@ -98,7 +101,9 @@ thread_local! {
     static EVENTS: RefCell<VecDeque<Event>> = const { RefCell::new(VecDeque::new()) };
     static DPI: Cell<i32> = const { Cell::new(96) };
     static OFFSET: Cell<i32> = const { Cell::new(0) };
-    static HOME: Cell<bool> = const { Cell::new(false) };
+    static HOME: Cell<Option<HomeLayout>> = const { Cell::new(None) };
+    static MODE: Cell<Mode> = const { Cell::new(Mode::Full) };
+    static FONTS: Cell<[HFONT; FONT_COUNT]> = const { Cell::new([null_mut(); FONT_COUNT]) };
     static ALERT: Cell<bool> = const { Cell::new(false) };
     static RUNNING: Cell<bool> = const { Cell::new(false) };
     static HOVER: Cell<i32> = const { Cell::new(0) };
@@ -145,42 +150,31 @@ unsafe fn paint(hwnd: HWND, dc: HDC) {
     SetDCBrushColor(dc, BG);
     FillRect(dc, &r, GetStockObject(DC_BRUSH));
     let offset = px(OFFSET.get());
+    let (x, y, size) = if let Some(layout) = HOME.get() {
+        paint_home(dc, layout, offset, r.bottom);
+        (layout.pad, 17, 34)
+    } else {
+        (LEFT, 23, 48)
+    };
     let icon = LoadImageW(
         GetModuleHandleW(null()),
         1usize as _,
         IMAGE_ICON,
-        px(48),
-        px(48),
+        px(size),
+        px(size),
         LR_SHARED,
     );
     DrawIconEx(
         dc,
-        px(LEFT),
-        px(23) - offset,
+        px(x),
+        px(y) - offset,
         icon,
-        px(48),
-        px(48),
+        px(size),
+        px(size),
         0,
         null_mut(),
         DI_NORMAL,
     );
-    if HOME.get() {
-        let bounds = RECT {
-            left: px(LEFT),
-            right: r.right - px(LEFT),
-            top: px(246) - offset,
-            bottom: px(505) - offset,
-        };
-        rounded(dc, bounds, PANEL, BORDER, 14);
-        SetDCBrushColor(dc, BORDER);
-        let line = RECT {
-            left: px(46),
-            right: r.right - px(46),
-            top: px(456) - offset,
-            bottom: px(456) - offset + 1,
-        };
-        FillRect(dc, &line, GetStockObject(DC_BRUSH));
-    }
 }
 unsafe fn list_item(item: &DRAWITEMSTRUCT) {
     let combo = item.CtlType == ODT_COMBOBOX;
@@ -234,17 +228,19 @@ unsafe fn list_item(item: &DRAWITEMSTRUCT) {
     }
 }
 unsafe fn button(item: &DRAWITEMSTRUCT) {
+    if HOME.get().is_some() {
+        home_button(item);
+        return;
+    }
     let dc = item.hDC;
     let id = item.CtlID as i32;
     let disabled = item.itemState & ODS_DISABLED != 0;
-    let primary = matches!(id, ACTION | SAVE | SELECT | COMPARE | INSTALL | ELEVATE);
+    let primary = matches!(id, SAVE | SELECT | COMPARE);
     let hover = HOVER.get() == id;
     let fill = if disabled {
         PANEL
     } else if item.itemState & ODS_SELECTED != 0 {
         rgb(0x15386d)
-    } else if id == ACTION && RUNNING.get() {
-        STOP
     } else if primary {
         if hover {
             rgb(0x3166ec)
@@ -282,16 +278,7 @@ unsafe fn button(item: &DRAWITEMSTRUCT) {
     );
     r.left += px(8);
     r.right -= px(8);
-    let mut flags = DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX;
-    if id == CHOOSE {
-        r.left += px(6);
-        let mut arrow = r;
-        arrow.right -= px(6);
-        DrawTextW(dc, wide("›").as_ptr(), -1, &mut arrow, flags | DT_RIGHT);
-        r.right -= px(22);
-    } else {
-        flags |= DT_CENTER;
-    }
+    let flags = DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX | DT_CENTER;
     DrawTextW(dc, text.as_mut_ptr(), -1, &mut r, flags);
     SelectObject(dc, old);
 }
@@ -299,7 +286,8 @@ unsafe fn button(item: &DRAWITEMSTRUCT) {
 unsafe fn paint_combo(hwnd: HWND, dc: HDC) {
     let mut r = RECT::default();
     GetClientRect(hwnd, &mut r);
-    SetDCBrushColor(dc, BG);
+    let home = HOME.get().is_some();
+    SetDCBrushColor(dc, if home { PILOT } else { BG });
     FillRect(dc, &r, GetStockObject(DC_BRUSH));
     let id = GetDlgCtrlID(hwnd);
     let disabled = IsWindowEnabled(hwnd) == 0;
@@ -310,6 +298,8 @@ unsafe fn paint_combo(hwnd: HWND, dc: HDC) {
         PANEL
     } else if hover || dropped {
         rgb(0x2b4b76)
+    } else if home {
+        FIELD
     } else {
         PANEL
     };
@@ -440,12 +430,15 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
         }
         WM_CTLCOLORSTATIC => {
             let id = GetDlgCtrlID(lp as HWND);
-            let bg = if (200..220).contains(&id) { PANEL } else { BG };
+            let bg = if HOME.get().is_some() {
+                home_background(id)
+            } else {
+                BG
+            };
             let fg = match id {
-                TITLE | 200 | 203 | 205 | 207 | 209 | 211 => WHITE,
+                TITLE | 200 | 210 | STATUS | COUNTS | DNS_COUNTS => WHITE,
                 HINT if ALERT.get() => ERROR,
-                STATUS if RUNNING.get() => rgb(0x83ebc8),
-                STATUS | COUNTS | DNS_COUNTS | HINT => ACCENT,
+                HINT if HOME.get().is_none() => ACCENT,
                 _ => MUTED,
             };
             return color(wp as _, fg, bg);
@@ -467,7 +460,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                     }
                 }
             }
-            if id != 0 && (is_interactive(id) || is_copy_ip(id)) && IsWindowEnabled(child) != 0 {
+            if id != 0 && is_interactive(id) && IsWindowEnabled(child) != 0 {
                 SetCursor(LoadCursorW(null_mut(), IDC_HAND));
                 return 1;
             }
@@ -476,7 +469,11 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
         WM_GETMINMAXINFO => {
             let m = &mut *(lp as *mut MINMAXINFO);
             m.ptMinTrackSize = POINT {
-                x: px(492),
+                x: px(if MODE.get() == Mode::Compact {
+                    366
+                } else {
+                    492
+                }),
                 y: px(400),
             };
         }
@@ -508,6 +505,13 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             }
         }
         WM_COMMAND if lp != 0 => enqueue(Event::Command((wp & 0xffff) as i32, (wp >> 16) as u32)),
+        WM_TIMER if wp == COPY_TIMER => {
+            KillTimer(hwnd, COPY_TIMER);
+            let hint = GetDlgItem(hwnd, CONSOLE_HINT);
+            if !hint.is_null() {
+                SetWindowTextW(hint, wide(COPY_HINT).as_ptr());
+            }
+        }
         WM_TIMER => enqueue(Event::Tick),
         WM_CLOSE => enqueue(Event::Quit),
         _ => return DefWindowProcW(hwnd, msg, wp, lp),
@@ -532,10 +536,17 @@ pub enum Font {
     Heading,
     Ip,
     Title,
+    Small,
+    Brand,
+    Meter,
+    Icon,
+    Station,
 }
+const FONT_COUNT: usize = Font::Station as usize + 1;
 pub struct Window {
     pub hwnd: HWND,
-    fonts: [HFONT; 5],
+    fonts: [HFONT; FONT_COUNT],
+    sizes: [(i32, i32); 3],
     children: Vec<(HWND, [i32; 4])>,
     pub width: i32,
     pub height: i32,
@@ -545,6 +556,7 @@ impl Drop for Window {
     fn drop(&mut self) {
         unsafe {
             DestroyWindow(self.hwnd);
+            FONTS.set([null_mut(); FONT_COUNT]);
             for font in self.fonts {
                 DeleteObject(font);
             }
@@ -552,8 +564,23 @@ impl Drop for Window {
     }
 }
 
-unsafe fn make_fonts() -> [HFONT; 5] {
-    [(15, 400), (15, 600), (18, 600), (21, 600), (24, 600)].map(|(size, weight)| {
+unsafe fn make_fonts() -> [HFONT; FONT_COUNT] {
+    let ui = w!("Segoe UI");
+    let mono = w!("Consolas");
+    let icons = w!("Segoe MDL2 Assets");
+    [
+        (15, 400, ui),
+        (15, 600, ui),
+        (18, 600, ui),
+        (22, 600, mono),
+        (24, 600, ui),
+        (14, 400, ui),
+        (20, 700, ui),
+        (15, 400, mono),
+        (14, 400, icons),
+        (28, 400, icons),
+    ]
+    .map(|(size, weight, face)| {
         CreateFontW(
             -px(size),
             0,
@@ -568,18 +595,18 @@ unsafe fn make_fonts() -> [HFONT; 5] {
             0,
             CLEARTYPE_QUALITY as _,
             0,
-            if size == 21 {
-                w!("Consolas")
-            } else {
-                w!("Segoe UI")
-            },
+            face,
         )
     })
 }
 
 impl Window {
-    pub fn new() -> Result<Self, String> {
+    pub fn new(compact: bool) -> Result<Self, String> {
         unsafe {
+            let mode = if compact { Mode::Compact } else { Mode::Full };
+            MODE.set(mode);
+            let sizes = [(804, 560), (396, 600), (WIDTH, HEIGHT)];
+            let (initial_width, initial_height) = sizes[mode as usize];
             DPI.set(GetDpiForSystem().max(96) as i32);
             let instance = GetModuleHandleW(null());
             let class = WNDCLASSW {
@@ -594,11 +621,11 @@ impl Window {
                 return Err("Windows не зарегистрировала окно PSVPN.".into());
             }
             let mut bounds = RECT {
-                right: px(WIDTH),
-                bottom: px(HEIGHT),
+                right: px(initial_width),
+                bottom: px(initial_height),
                 ..Default::default()
             };
-            AdjustWindowRectEx(&mut bounds, STYLE, 0, 0);
+            AdjustWindowRectExForDpi(&mut bounds, STYLE, 0, 0, DPI.get() as _);
             let mut area = RECT::default();
             SystemParametersInfoW(SPI_GETWORKAREA, 0, (&mut area as *mut RECT).cast(), 0);
             let width = (bounds.right - bounds.left).min(area.right - area.left);
@@ -624,11 +651,11 @@ impl Window {
             if win_dpi > 0 && win_dpi != DPI.get() {
                 DPI.set(win_dpi);
                 let mut adj = RECT {
-                    right: px(WIDTH),
-                    bottom: px(HEIGHT),
+                    right: px(initial_width),
+                    bottom: px(initial_height),
                     ..Default::default()
                 };
-                AdjustWindowRectEx(&mut adj, STYLE, 0, 0);
+                AdjustWindowRectExForDpi(&mut adj, STYLE, 0, 0, DPI.get() as _);
                 let w = (adj.right - adj.left).min(area.right - area.left);
                 let h = (adj.bottom - adj.top).min(area.bottom - area.top);
                 SetWindowPos(
@@ -649,13 +676,15 @@ impl Window {
             );
             apply_theme(hwnd, w!("DarkMode_Explorer"));
             let fonts = make_fonts();
+            FONTS.set(fonts);
             let mut win = Self {
                 hwnd,
                 fonts,
+                sizes,
                 children: vec![],
-                width: WIDTH,
-                height: HEIGHT,
-                extent: HEIGHT,
+                width: initial_width,
+                height: initial_height,
+                extent: initial_height,
             };
             if fonts.iter().any(|p| p.is_null()) || SetTimer(hwnd, 1, 200, None) == 0 {
                 return Err("Не удалось подготовить окно PSVPN.".into());
@@ -673,6 +702,7 @@ impl Window {
             let next = make_fonts();
             if next.iter().all(|p| !p.is_null()) {
                 let old = std::mem::replace(&mut self.fonts, next);
+                FONTS.set(next);
                 for &(child, _) in &self.children {
                     SendMessageW(child, WM_SETFONT, self.fonts[Font::Body as usize] as _, 0);
                 }
@@ -733,17 +763,20 @@ impl Window {
     pub fn send(&self, id: i32, msg: u32, a: usize, b: isize) -> isize {
         unsafe { SendMessageW(self.get(id), msg, a, b) }
     }
-    pub fn clear(&mut self, home: bool, extent: i32) {
+    pub(super) fn clear(&mut self, mode: Mode) {
         unsafe {
             for (h, _) in self.children.drain(..) {
                 DestroyWindow(h);
             }
-            HOME.set(home);
+            HOME.set(None);
             HOVER.set(0);
             OFFSET.set(0);
-            self.extent = extent;
-            self.scroll(0);
-            self.size();
+            self.switch_mode(mode);
+            if mode == Mode::Tool {
+                self.extent = HEIGHT;
+                self.scroll(0);
+                self.size();
+            }
         }
     }
     pub fn scroll(&self, delta: i32) {
@@ -764,16 +797,17 @@ impl Window {
         }
     }
     pub fn reveal(&self) {
-        unsafe {
-            let h = GetFocus();
-            if let Some((_, [_, y, _, height])) = self.children.iter().find(|(c, _)| *c == h) {
-                let top = y - OFFSET.get();
-                let bottom = top + (*height).min(100);
-                if top < 0 {
-                    self.scroll(top - 12);
-                } else if bottom > self.height {
-                    self.scroll(bottom - self.height + 12);
-                }
+        self.reveal_control(unsafe { GetDlgCtrlID(GetFocus()) });
+    }
+    pub fn reveal_control(&self, id: i32) {
+        let h = self.get(id);
+        if let Some((_, [_, y, _, height])) = self.children.iter().find(|(c, _)| *c == h) {
+            let top = y - OFFSET.get();
+            let bottom = top + (*height).min(100);
+            if top < 0 {
+                self.scroll(top - 12);
+            } else if bottom > self.height {
+                self.scroll(bottom - self.height + 12);
             }
         }
     }
@@ -899,8 +933,11 @@ impl Window {
             SS_ENDELLIPSIS | SS_CENTERIMAGE
         } else {
             SS_LEFT
-        } | if id == DNS_COUNTS { SS_RIGHT } else { 0 }
-            | if is_copy_ip(id) { SS_NOTIFY } else { 0 };
+        } | if matches!(id, DNS_COUNTS | 210) {
+            SS_RIGHT
+        } else {
+            0
+        };
         self.child(id, w!("STATIC"), text, style | SS_NOPREFIX, r, font);
     }
     pub fn btn(&mut self, id: i32, text: &str, r: [i32; 4]) {
@@ -968,7 +1005,12 @@ impl Window {
         for name in names {
             self.send(id, CB_ADDSTRING, 0, wide(&name).as_ptr() as _);
         }
-        self.send(id, CB_SETITEMHEIGHT, usize::MAX, px(29) as _);
+        self.send(
+            id,
+            CB_SETITEMHEIGHT,
+            usize::MAX,
+            px(if HOME.get().is_some() { 35 } else { 29 }) as _,
+        );
         self.send(id, CB_SETCURSEL, index, 0);
     }
     pub fn list(&mut self, r: [i32; 4]) {
@@ -1025,6 +1067,13 @@ impl Window {
             }
             CloseClipboard();
             ok
+        }
+    }
+    pub fn copy_feedback(&self, text: &str) {
+        // Live stats refresh the gateway hint independently of the console sheet.
+        self.set(CONSOLE_HINT, text);
+        unsafe {
+            SetTimer(self.hwnd, COPY_TIMER, 1800, None);
         }
     }
     pub fn prompt(&self, title: &str, label: &str, initial: &str) -> Option<String> {

@@ -84,12 +84,14 @@ fn dpapi_roundtrip_and_atomic_replacement() -> io::Result<()> {
     store.groups.push(group);
     store.selected_link = Some(LINK.into());
     store.adapter_id = Some("fixture-adapter".into());
+    store.compact = true;
     save_to(&path, &store)?;
     let bytes = fs::read(&path)?;
     for marker in ["fixture-", "example.invalid", "Demo"] {
         assert!(!bytes.windows(marker.len()).any(|w| w == marker.as_bytes()));
     }
     let mut loaded = load_from(&path)?;
+    assert!(loaded.compact);
     let group = &loaded.groups[1];
     assert!(group.nodes.len() == 2 && group.nodes[0].link == LINK && group.name == "Тест");
     assert!(group.url.as_deref() == Some(URL) && group.client == 2 && group.from_json);
@@ -121,6 +123,7 @@ fn legacy_fields_and_corruption() -> io::Result<()> {
     let mut bytes = dpapi(LEGACY.as_bytes(), true)?;
     fs::write(&path, &*bytes)?;
     let store = load_from(&path)?;
+    assert!(!store.compact);
     assert!(fs::read(&path)? == *bytes);
     let group = &store.groups[0];
     assert!(group.name == "Тест" && group.from_json && group.client == 2);

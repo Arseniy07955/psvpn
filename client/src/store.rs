@@ -122,6 +122,7 @@ pub struct Store {
     pub selected_link: Option<String>,
     pub adapter_id: Option<String>,
     pub mtu_override: Option<u32>,
+    pub compact: bool,
     pub favorites: Vec<String>,
     pub zapret: Option<crate::gateway::ZapretTuning>,
 }

@@ -27,6 +27,8 @@ struct SavedStore {
     adapter_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     mtu_override: Option<u32>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    compact: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     favorites: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -118,6 +120,7 @@ pub(super) fn load_from(path: &Path) -> io::Result<Store> {
         selected_link: data.selected_link,
         adapter_id: data.adapter_id,
         mtu_override,
+        compact: data.compact,
         favorites: data.favorites,
         zapret: data
             .zapret
@@ -153,6 +156,7 @@ pub(super) fn save_to(path: &Path, store: &Store) -> io::Result<()> {
         selected_link: store.selected_link.clone(),
         adapter_id: store.adapter_id.clone(),
         mtu_override: store.mtu_override.filter(|m| (1280..=1400).contains(m)),
+        compact: store.compact,
         favorites: store.favorites.clone(),
         zapret: store.zapret,
     };
