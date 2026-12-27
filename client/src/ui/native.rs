@@ -550,7 +550,7 @@ pub struct Window {
     children: Vec<(HWND, [i32; 4])>,
     pub width: i32,
     pub height: i32,
-    extent: i32,
+    pub(super) extent: i32,
 }
 impl Drop for Window {
     fn drop(&mut self) {
@@ -605,7 +605,7 @@ impl Window {
         unsafe {
             let mode = if compact { Mode::Compact } else { Mode::Full };
             MODE.set(mode);
-            let sizes = [(804, 560), (396, 600), (WIDTH, HEIGHT)];
+            let sizes = [(804, 620), (396, 668), (WIDTH, HEIGHT)];
             let (initial_width, initial_height) = sizes[mode as usize];
             DPI.set(GetDpiForSystem().max(96) as i32);
             let instance = GetModuleHandleW(null());

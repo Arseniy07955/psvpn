@@ -1009,12 +1009,33 @@ mod tests {
         });
         app.navigate(Page::Home);
         let full_width = app.win.width;
+        assert!(
+            app.win.extent <= app.win.height,
+            "full home overflow: {} > {}",
+            app.win.extent,
+            app.win.height
+        );
         assert_eq!(app.win.text(SETTINGS), "Скрыть настройки");
         assert_eq!(app.win.text(ALT_DNS), "Второй DNS\t10.6.1.54");
         if let Some(dir) = std::env::var_os("PSVPN_RENDER_TEST") {
             app.win
                 .preview(&std::path::PathBuf::from(dir).join("panel.ppm"));
         }
+        // Zapret without admin shows the extra elevate button and must fit without clipping.
+        app.admin_required = true;
+        app.message = "Запуск без VPN (General · UDP обычный). Если запущен системный Zapret, сохраним его правила.".into();
+        app.render(false);
+        assert!(
+            app.win.extent <= app.win.height,
+            "full home with extra action overflow: {} > {}",
+            app.win.extent,
+            app.win.height
+        );
+        if let Some(dir) = std::env::var_os("PSVPN_RENDER_TEST") {
+            app.win
+                .preview(&std::path::PathBuf::from(dir).join("panel-extra.ppm"));
+        }
+        app.admin_required = false;
         // Exercise the same command path as a click without writing user profiles.
         app.read_only = true;
         app.win.send(MTU_MODE, CB_SETCURSEL, 2, 0);
@@ -1028,6 +1049,25 @@ mod tests {
         app.command(SETTINGS, BN_CLICKED).unwrap();
         let compact_width = app.win.width;
         assert!(app.data.compact && compact_width < full_width);
+        assert!(
+            app.win.extent <= app.win.height,
+            "compact home overflow: {} > {}",
+            app.win.extent,
+            app.win.height
+        );
+        // Also verify compact mode fits with the extra action button visible.
+        app.admin_required = true;
+        app.message = "Запуск без VPN (General · UDP обычный). Если запущен системный Zapret, сохраним его правила.".into();
+        app.render(false);
+        assert!(
+            app.win.extent <= app.win.height,
+            "compact home with extra action overflow: {} > {}",
+            app.win.extent,
+            app.win.height
+        );
+        app.admin_required = false;
+        app.message = "Оставьте компьютер включённым во время игры.".into();
+        app.render(false);
         assert!(app.win.get(IP).is_null());
         assert_eq!(app.win.text(SETTINGS), "Показать настройки");
         assert_eq!(app.win.text(STATUS), "UDP в обе стороны");
