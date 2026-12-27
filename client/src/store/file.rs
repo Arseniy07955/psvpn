@@ -1,4 +1,4 @@
-use super::{feed_client, profiles, subscription::parse_url, Group, Store};
+use super::{feed_client, profiles, subscription::parse_url, Group, Store, Usage};
 use serde::{Deserialize, Serialize};
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
@@ -25,6 +25,12 @@ struct SavedStore {
     groups: Vec<SavedGroup>,
     selected_link: Option<String>,
     adapter_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    mtu_override: Option<u32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    favorites: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    zapret: Option<crate::gateway::ZapretTuning>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -39,6 +45,8 @@ struct SavedGroup {
     client: i32,
     #[serde(default)]
     from_json: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    usage: Option<Usage>,
 }
 
 fn path() -> Option<PathBuf> {
@@ -101,18 +109,28 @@ pub(super) fn load_from(path: &Path) -> io::Result<Store> {
             client: feed_client(group.client),
             from_json: group.from_json,
             utc_ticks: group.utc_ticks,
+            usage: group.usage,
         });
     }
+    let mtu_override = data.mtu_override.filter(|m| (1280..=1400).contains(m));
     Ok(Store {
         groups,
         selected_link: data.selected_link,
         adapter_id: data.adapter_id,
+        mtu_override,
+        favorites: data.favorites,
+        zapret: data
+            .zapret
+            .filter(|z| z.region < crate::gateway::REGIONS.len()),
     })
 }
 
 pub(super) fn save_to(path: &Path, store: &Store) -> io::Result<()> {
     let mut groups = Vec::with_capacity(store.groups.len());
     for group in &store.groups {
+        if matches!(group.nodes.as_slice(), [node] if node.is_zapret()) && group.url.is_none() {
+            continue;
+        }
         validate(group.url.as_deref(), group.nodes.len(), group.utc_ticks)?;
         // Reject corrupt input before replacing a readable library.
         let links = group
@@ -127,12 +145,16 @@ pub(super) fn save_to(path: &Path, store: &Store) -> io::Result<()> {
             utc_ticks: group.utc_ticks,
             client: group.client.into(),
             from_json: group.from_json,
+            usage: group.usage.clone(),
         });
     }
     let data = SavedStore {
         groups,
         selected_link: store.selected_link.clone(),
         adapter_id: store.adapter_id.clone(),
+        mtu_override: store.mtu_override.filter(|m| (1280..=1400).contains(m)),
+        favorites: store.favorites.clone(),
+        zapret: store.zapret,
     };
     let plain = Zeroizing::new(serde_json::to_vec(&data)?);
     let encrypted = dpapi(&plain, true)?;

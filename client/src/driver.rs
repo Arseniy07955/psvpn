@@ -42,7 +42,17 @@ impl Drop for Http {
     }
 }
 
-unsafe fn download() -> Result<Vec<u8>, u8> {
+pub(crate) fn download_flowseal(cancel: &std::sync::atomic::AtomicBool) -> Result<Vec<u8>, u8> {
+    unsafe {
+        download(w!("github.com"), w!("/Flowseal/zapret-discord-youtube/releases/download/2.0.0/zapret-discord-youtube-2.0.0.zip"), Some(cancel))
+    }
+}
+
+unsafe fn download(
+    host: *const u16,
+    path: *const u16,
+    github: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<Vec<u8>, u8> {
     let start = Instant::now();
     let session = Http::new(WinHttpOpen(
         w!("PSVPN"),
@@ -54,17 +64,23 @@ unsafe fn download() -> Result<Vec<u8>, u8> {
     if WinHttpSetTimeouts(session.0, 10000, 10000, 10000, 15000) == 0 {
         return Err(4);
     }
-    let server = Http::new(WinHttpConnect(session.0, w!("npcap.com"), 443, 0))?;
+    let server = Http::new(WinHttpConnect(session.0, host, 443, 0))?;
     let req = Http::new(WinHttpOpenRequest(
         server.0,
         w!("GET"),
-        w!("/dist/npcap-1.90.exe"),
+        path,
         null(),
         null(),
         null(),
         WINHTTP_FLAG_SECURE,
     ))?;
-    let disabled = WINHTTP_DISABLE_REDIRECTS | WINHTTP_DISABLE_COOKIES;
+    // GitHub redirects to its HTTPS release CDN. Keep redirects off for Npcap.
+    let disabled = WINHTTP_DISABLE_COOKIES
+        | if github.is_some() {
+            WINHTTP_DISABLE_AUTHENTICATION
+        } else {
+            WINHTTP_DISABLE_REDIRECTS
+        };
     let mut status = 0u32;
     if WinHttpSetOption(
         req.0,
@@ -90,7 +106,8 @@ unsafe fn download() -> Result<Vec<u8>, u8> {
     let mut data = Vec::new();
     loop {
         let mut count = 0;
-        if start.elapsed().as_secs() >= 60
+        if github.is_some_and(|stop| stop.load(std::sync::atomic::Ordering::Relaxed))
+            || start.elapsed().as_secs() >= 60
             || WinHttpReadData(req.0, buf.as_mut_ptr().cast(), buf.len() as u32, &mut count) == 0
             || data.len() + count as usize > MAX
         {
@@ -109,9 +126,9 @@ unsafe fn install(check: bool) -> Result<u8, u8> {
         if driver_installed() {
             return Ok(0);
         }
-        if MessageBoxW(null_mut(),w!("Скачать Npcap 1.90 с npcap.com и открыть официальный мастер?\n\nWindows запросит права администратора. Установка может ненадолго прервать связь. Профили и пинг доступны и без драйвера."),w!("PSVPN · Установка Npcap"), MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2)!=IDYES {return Ok(2);}
+        if MessageBoxW(null_mut(),w!("Скачать Npcap 1.90 с npcap.com и открыть официальный мастер?\n\nВ открывшемся окне нажмите «I Agree → Install» — настройки по умолчанию подходят. Чтобы не запускать PSVPN от администратора каждый раз, оставьте снятой галочку «Restrict Npcap driver's access to Administrators only».\n\nWindows запросит права администратора. Установка может ненадолго прервать связь. Профили и пинг доступны и без драйвера."),w!("PSVPN · Установка Npcap"), MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2)!=IDYES {return Ok(2);}
     }
-    let bytes = download()?;
+    let bytes = download(w!("npcap.com"), w!("/dist/npcap-1.90.exe"), None)?;
     if format!("{:X}", Sha256::digest(&bytes)) != EXPECTED {
         return Err(3);
     }

@@ -1,6 +1,6 @@
 //! Fixed-size engine → GUI snapshot. Only counters, no payloads or peer addresses.
-pub const FRAME_SIZE: usize = 4 + 7 * 8;
-const MAGIC: &[u8; 4] = b"PSV1";
+pub const FRAME_SIZE: usize = 4 + 9 * 8;
+const MAGIC: &[u8; 4] = b"PSV2";
 
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Snapshot {
@@ -11,6 +11,8 @@ pub struct Snapshot {
     pub received: u64,
     pub queries: u64,
     pub replies: u64,
+    pub sent_bytes: u64,
+    pub received_bytes: u64,
 }
 
 impl Snapshot {
@@ -26,6 +28,8 @@ impl Snapshot {
             self.received,
             self.queries,
             self.replies,
+            self.sent_bytes,
+            self.received_bytes,
         ];
         for (chunk, value) in buf[4..].as_chunks_mut::<8>().0.iter_mut().zip(values) {
             chunk.copy_from_slice(&value.to_le_bytes());
@@ -37,11 +41,12 @@ impl Snapshot {
         if &buf[..4] != MAGIC {
             return None;
         }
-        let mut fields = [0u64; 7];
+        let mut fields = [0u64; 9];
         for (field, bytes) in fields.iter_mut().zip(buf[4..].as_chunks::<8>().0) {
             *field = u64::from_le_bytes(*bytes);
         }
-        let [arp, seen, ipv4, sent, received, queries, replies] = fields;
+        let [arp, seen, ipv4, sent, received, queries, replies, sent_bytes, received_bytes] =
+            fields;
         Some(Self {
             arp,
             seen,
@@ -50,6 +55,8 @@ impl Snapshot {
             received,
             queries,
             replies,
+            sent_bytes,
+            received_bytes,
         })
     }
 }
@@ -67,6 +74,8 @@ mod tests {
             received: u64::MAX,
             queries: 13,
             replies: 11,
+            sent_bytes: 1200,
+            received_bytes: 3400,
         };
         assert_eq!(Snapshot::decode(&snapshot.encode()), Some(snapshot));
         assert_eq!(Snapshot::decode(&[0; FRAME_SIZE]), None);

@@ -1,10 +1,9 @@
 use super::{
     check_cancel,
-    process::Xray,
-    relay::{random_id, Relay},
-    wait_until, Profile,
+    relay::{random_id, with_relay, ProbeResult, Relay},
+    wait_until,
 };
-use std::net::{Ipv4Addr, SocketAddr, ToSocketAddrs};
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, ToSocketAddrs};
 use std::sync::{atomic::AtomicBool, mpsc};
 use std::time::{Duration, Instant};
 
@@ -27,14 +26,14 @@ pub const REGIONS: &[(&str, &str)] = &[
     ("США · Орегон", "ping-or.ds.on.epicgames.com"),
 ];
 
-const PORT: u16 = 22222;
+pub(super) const PORT: u16 = 22222;
 const SAMPLES: usize = 7;
 const INTERVAL: Duration = Duration::from_millis(375);
 const TIMEOUT: Duration = Duration::from_millis(1100);
 const DNS_ERROR: &str = "Не удалось получить IPv4 региона Epic. Проверьте DNS или смените регион.";
 const NO_REPLY: &str = "Сервер Fortnite не ответил через выбранный профиль. Проверьте поддержку UDP или выберите другой сервер.";
 
-fn public(ip: Ipv4Addr) -> bool {
+pub(super) fn public(ip: Ipv4Addr) -> bool {
     !ip.is_private()
         && !ip.is_loopback()
         && !ip.is_link_local()
@@ -72,11 +71,11 @@ pub fn resolve(host: &str) -> Result<Ipv4Addr, String> {
         .ok_or_else(|| DNS_ERROR.into())
 }
 
-fn packet(target: Ipv4Addr, id: [u8; 2], sequence: u16, stamp: u64) -> [u8; 32] {
+fn packet(target: SocketAddrV4, id: [u8; 2], sequence: u16, stamp: u64) -> [u8; 32] {
     let mut packet = [0u8; 32];
     packet[3] = 1;
-    packet[4..8].copy_from_slice(&target.octets());
-    packet[8..10].copy_from_slice(&PORT.to_be_bytes());
+    packet[4..8].copy_from_slice(&target.ip().octets());
+    packet[8..10].copy_from_slice(&target.port().to_be_bytes());
     packet[10..12].copy_from_slice(&id);
     packet[12..14].copy_from_slice(&sequence.to_be_bytes());
     packet[16..24].copy_from_slice(&stamp.to_le_bytes());
@@ -107,11 +106,25 @@ pub struct Score {
     pub loss: u32,
 }
 
-fn score(samples: &[Option<f64>]) -> Result<Score, String> {
+impl Score {
+    pub(super) fn reliable(&self) -> bool {
+        !self.rank.0
+    }
+
+    // Keep a working mode on close results. A small difference in a single
+    // sample is not evidence of an improvement in the route.
+    pub(super) fn improves(&self, current: &Self) -> bool {
+        self.loss < current.loss
+            || (self.loss == current.loss
+                && f64::from_bits(self.rank.2) + 3.0 <= f64::from_bits(current.rank.2))
+    }
+}
+
+pub(super) fn score(samples: &[Option<f64>]) -> Option<Score> {
     let mut values: Vec<_> = samples.iter().flatten().copied().collect();
     let n = values.len();
     if n == 0 {
-        return Err(NO_REPLY.into());
+        return None;
     }
     let loss = (samples.len() - n) as f64 / samples.len() as f64;
     let jitter =
@@ -120,7 +133,7 @@ fn score(samples: &[Option<f64>]) -> Result<Score, String> {
     let median = (values[(n - 1) / 2] + values[n / 2]) / 2.0;
     let peak = values[n - 1];
     let weighted = median + (peak - median) * 0.35 + 0.5 * jitter + loss * 250.0;
-    Ok(Score {
+    Some(Score {
         rank: (n < 3 || loss > 0.20, loss.to_bits(), weighted.to_bits()),
         median: median.round() as u32,
         peak: peak.round() as u32,
@@ -129,29 +142,68 @@ fn score(samples: &[Option<f64>]) -> Result<Score, String> {
     })
 }
 
-pub fn ping(profile: &Profile, target: Ipv4Addr, cancel: &AtomicBool) -> Result<Score, String> {
+pub(super) fn ping(port: u16, target: Ipv4Addr, cancel: &AtomicBool) -> Result<Score, String> {
+    try_ping(port, target, cancel)?.ok_or_else(|| NO_REPLY.into())
+}
+
+/// No matching echo is a measurement outcome. A socket error is separate.
+pub(super) fn try_ping(
+    port: u16,
+    target: Ipv4Addr,
+    cancel: &AtomicBool,
+) -> ProbeResult<Option<Score>> {
     check_cancel(cancel)?;
     if !public(target) {
-        return Err(DNS_ERROR.into());
+        return Err(DNS_ERROR.to_owned().into());
     }
-    let core = Xray::start(profile, cancel)?;
-    let relay = Relay::open(core.port, cancel)?;
-    let id = random_id()?;
-    let epoch = Instant::now();
-    let mut next = epoch;
-    measure(|sequence| {
-        wait_until(next, cancel)?;
-        let msg = packet(target, id, sequence, epoch.elapsed().as_nanos() as u64);
-        let start = Instant::now();
-        relay.send(&msg)?;
-        next = Instant::now() + INTERVAL;
-        let rtt = relay.receive(start, TIMEOUT, cancel, |reply| reply == msg)?;
-        check_cancel(cancel)?;
-        Ok(rtt.map(|d| d.as_secs_f64() * 1000.0))
+    series(port, SocketAddrV4::new(target, PORT), cancel)
+}
+
+pub(super) fn series(
+    port: u16,
+    target: SocketAddrV4,
+    cancel: &AtomicBool,
+) -> ProbeResult<Option<Score>> {
+    with_relay(port, cancel, |relay| {
+        // A replacement association gets a fresh warmup, ID and sample set.
+        let id = random_id()?;
+        let epoch = Instant::now();
+        let mut next = epoch;
+        measure(|sequence| {
+            wait_until(next, cancel)?;
+            let msg = packet(target, id, sequence, epoch.elapsed().as_nanos() as u64);
+            next = Instant::now() + INTERVAL;
+            echo(relay, &msg, cancel)
+        })
     })
 }
 
-fn measure(mut probe: impl FnMut(u16) -> Result<Option<f64>, String>) -> Result<Score, String> {
+fn echo(relay: &Relay, msg: &[u8; 32], cancel: &AtomicBool) -> ProbeResult<Option<f64>> {
+    let start = Instant::now();
+    relay.send(msg)?;
+    let rtt = relay.receive(start, TIMEOUT, cancel, |reply| reply == msg)?;
+    check_cancel(cancel)?;
+    Ok(rtt.map(|d| d.as_secs_f64() * 1000.0))
+}
+
+pub(super) fn available(port: u16, target: Ipv4Addr, cancel: &AtomicBool) -> Result<bool, String> {
+    if !public(target) {
+        return Err(DNS_ERROR.into());
+    }
+    let target = SocketAddrV4::new(target, PORT);
+    with_relay(port, cancel, |relay| {
+        let id = random_id()?;
+        for sequence in 0..2 {
+            if echo(relay, &packet(target, id, sequence, 0), cancel)?.is_some() {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    })
+    .map_err(String::from)
+}
+
+fn measure(mut probe: impl FnMut(u16) -> ProbeResult<Option<f64>>) -> ProbeResult<Option<Score>> {
     // Sequence zero warms the route but does not count toward the score.
     let mut received = probe(0)?.is_some();
     let mut samples = [None; SAMPLES];
@@ -160,10 +212,10 @@ fn measure(mut probe: impl FnMut(u16) -> Result<Option<f64>, String>) -> Result<
         *sample = probe(sequence)?;
         received |= sample.is_some();
         if !received && sequence == 2 {
-            return Err(NO_REPLY.into());
+            return Ok(None);
         }
     }
-    score(&samples)
+    Ok(score(&samples))
 }
 
 #[cfg(test)]
@@ -200,7 +252,7 @@ mod tests {
     #[test]
     fn ue_echo_checksum_vector() {
         let msg = packet(
-            Ipv4Addr::new(192, 0, 2, 7),
+            SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 7), PORT),
             [0x12, 0x34],
             0x5678,
             0x0102030405060708,
@@ -224,6 +276,7 @@ mod tests {
                 _ => panic!("unexpected probe"),
             })
         })
+        .unwrap()
         .unwrap();
         assert_eq!((result.median, result.peak, result.loss), (30, 30, 14));
         let mut sent = Vec::new();
@@ -231,7 +284,7 @@ mod tests {
             sent.push(seq);
             Ok(None)
         });
-        assert_eq!(result.unwrap_err(), NO_REPLY);
+        assert!(result.unwrap().is_none());
         assert_eq!(sent, [0, 1, 2]);
     }
 
@@ -255,6 +308,6 @@ mod tests {
         let stable = score(&[38., 39., 40., 38., 39., 40., 39.].map(Some)).unwrap();
         assert!(stable < spikes && spikes < loss);
         assert!(loss < score(&[Some(3.), None, Some(5.), None]).unwrap());
-        assert!(score(&[None; 7]).is_err());
+        assert!(score(&[None; 7]).is_none());
     }
 }

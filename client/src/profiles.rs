@@ -25,6 +25,24 @@ pub struct Profile {
     pub port: u16,
 }
 
+// A runtime-only choice, deliberately outside the import/link grammar. A
+// subscription cannot select a direct connection or start a packet filter.
+impl Profile {
+    pub fn zapret() -> Self {
+        Self {
+            name: "Zapret · Авто".into(),
+            protocol: "Zapret".into(),
+            host: String::new(),
+            link: "builtin:zapret".into(),
+            port: 0,
+        }
+    }
+
+    pub fn is_zapret(&self) -> bool {
+        self.link == "builtin:zapret" && self.protocol == "Zapret"
+    }
+}
+
 pub fn parse(link: &str) -> Result<Profile, String> {
     link::read(link).map(|(node, _)| node)
 }

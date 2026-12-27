@@ -42,8 +42,16 @@ const FILE: i32 = 23;
 const SAVE: i32 = 24;
 const SINGLE: i32 = 25;
 const COMPARE: i32 = 26;
+const STAR: i32 = 27;
+const RENAME: i32 = 28;
+const REMOVE_NODE: i32 = 29;
+const COPY_DIAG: i32 = 30;
+const REFRESH_ALL: i32 = 38;
+const ELEVATE: i32 = 47;
+const TUNE: i32 = 48;
+const RESTORE: i32 = 49;
 fn is_button(id: i32) -> bool {
-    (HELP..=COMPARE).contains(&id)
+    (HELP..=COPY_DIAG).contains(&id) || matches!(id, REFRESH_ALL | ELEVATE | TUNE | RESTORE)
 }
 fn normalize_crlf(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
@@ -69,15 +77,19 @@ const UA: i32 = 34;
 const SOURCE: i32 = 35;
 const ALIAS: i32 = 36;
 const REGION: i32 = 37;
+const MTU_MODE: i32 = 39;
 const TITLE: i32 = 40;
 const HINT: i32 = 41;
 const STATUS: i32 = 42;
 const COUNTS: i32 = 43;
 const DETAIL: i32 = 44;
 const DNS_COUNTS: i32 = 45;
+const RATE: i32 = 46;
 const MTU: i32 = 212;
 const ZERO: &str = "UDP   ↑  0     ↓  0";
 const ZERO_DNS: &str = "Ответы DNS   0 / 0";
+const PING_HINT: &str = "«Подобрать Zapret» проверит сервисы и дважды сравнит обычный и щадящий UDP. Для подбора нужны права администратора. Пинг в матче может отличаться.";
+const RESTARTING: &str = "Перезапускаем PSVPN от имени администратора…";
 
 #[link(name = "user32")]
 extern "system" {
@@ -102,6 +114,8 @@ struct App {
     data: Store,
     read_only: bool,
     driver: bool,
+    admin_required: bool,
+    measured_pmtu: Option<u32>,
     lans: Vec<Adapter>,
     lan: usize,
     selected: Option<Row>,
@@ -109,10 +123,14 @@ struct App {
     visible: Vec<Row>,
     region: usize,
     results: HashMap<Row, Option<Score>>,
+    zapret_allowed: bool,
+    session_preset: Option<gateway::ZapretPreset>,
+    zapret_note: Option<String>,
     task: Option<Task>,
     session: Option<Session>,
     counts: String,
     dns_counts: String,
+    rate: String,
     status: String,
     message: String,
     alert: bool,
@@ -120,7 +138,7 @@ struct App {
 
 impl App {
     fn new(check: bool) -> Result<Self, String> {
-        let (data, read_only) = if check {
+        let (mut data, read_only) = if check {
             (initial()?, true)
         } else {
             match store::load() {
@@ -138,6 +156,7 @@ impl App {
                 Err(_) => (initial()?, true),
             }
         };
+        data.add_builtin();
         let lans = if check {
             vec![]
         } else {
@@ -148,6 +167,7 @@ impl App {
             .position(|a| Some(&a.id) == data.adapter_id.as_ref())
             .unwrap_or(0);
         let selected = active(&data);
+        let region = data.zapret.map_or(0, |z| z.region);
         Ok(Self {
             win: Window::new()?,
             page: Page::Home,
@@ -155,17 +175,23 @@ impl App {
             data,
             read_only,
             driver: check || gateway::driver_installed(),
+            admin_required: !check && gateway::npcap_admin_only() && !gateway::is_elevated(),
+            measured_pmtu: None,
             lans,
             lan,
             selected,
             query: String::new(),
             visible: vec![],
-            region: 0,
+            region,
             results: HashMap::new(),
+            zapret_allowed: false,
+            session_preset: None,
+            zapret_note: None,
             task: None,
             session: None,
             counts: ZERO.into(),
             dns_counts: ZERO_DNS.into(),
+            rate: String::new(),
             status: String::new(),
             message: String::new(),
             alert: false,
@@ -186,17 +212,27 @@ impl App {
                     return;
                 }
                 self.status="Шлюз выключен".into();
-                if self.read_only {self.alert=true;"Не удалось открыть профили. Исходный файл сохранён. Доступен локальный режим."}
-                else if !self.driver {"Для запуска шлюза нужен Npcap. После установки нажмите «Проверить снова». Профили и пинг доступны без драйвера."}
-                else if self.lans.is_empty(){"Нет доступного адаптера. Подключите ПК к роутеру и нажмите «Обновить адаптеры»."}
-                else if self.selected.is_none(){"Добавьте подключение или выберите сервер из списка."}
-                else if self.selected.is_some_and(|r|r.node(&self.data).link=="socks5://127.0.0.1:2080"){"Включите SOCKS5 с UDP в Throne или нажмите «Добавить» для своей подписки. ПК и консоль должны быть в одной сети."}
-                else {"Подключите ПК и консоль к одному роутеру. При запуске шлюз проверит UDP через выбранный сервер."}
+                if self.read_only {self.alert=true;"Не удалось открыть профили. Исходный файл сохранён. Доступен локальный режим.".into()}
+                else if !self.driver {"Для запуска шлюза нужен Npcap. После установки нажмите «Проверить снова». Профили и пинг доступны без драйвера.".into()}
+                else if self.admin_required {"Npcap установлен в режиме только для администраторов. Нажмите «Запустить от админа» или переустановите Npcap без галочки Admin-only.".into()}
+                else if self.lans.is_empty(){"Нет доступного адаптера. Подключите ПК к роутеру и нажмите «Обновить адаптеры».".into()}
+                else if self.selected.is_none(){"Добавьте подключение или выберите сервер из списка.".into()}
+                else if self.selected.is_some_and(|r| r.node(&self.data).is_zapret()) {
+                    if let Some(preset) = self.preferred_zapret() {
+                        format!("Запуск без VPN ({}). Если запущен системный Zapret, сохраним его правила.", preset.label())
+                    } else if gateway::is_elevated() {
+                        "Запуск без VPN. Если Zapret уже работает, сохраним его правила. Иначе подберём стратегию Flowseal.".into()
+                    } else {
+                        "Запуск без VPN. Если Zapret уже работает, сохраним его правила. Для автоподбора Flowseal нужны права администратора.".into()
+                    }
+                }
+                else if self.selected.is_some_and(|r|r.node(&self.data).link=="socks5://127.0.0.1:2080"){"Включите SOCKS5 с UDP в Throne или нажмите «Добавить» для своей подписки. ПК и консоль должны быть в одной сети.".into()}
+                else {"Подключите ПК и консоль к одному роутеру. При запуске шлюз проверит UDP через выбранный сервер.".into()}
             }
-            Page::Library=>"Выберите сервер. Для подписок при обновлении отправляется HWID этого ПК. Адреса консоли сохраняются.",
-            Page::Ping=>"До 50 подключений за серию. Семь запросов на сервер. Пинг до региона Epic может отличаться от пинга в матче.",
-            _=>"",
-        }.into();
+            Page::Library=>"Выберите сервер. Для подписок при обновлении отправляется HWID этого ПК. Адреса консоли сохраняются.".into(),
+            Page::Ping=>PING_HINT.into(),
+            _=>String::new(),
+        };
         self.render(false);
     }
     fn hint(&mut self, msg: impl Into<String>, alert: bool) {
@@ -209,32 +245,120 @@ impl App {
             self.win.scroll(HEIGHT);
         }
     }
+    pub(super) fn home_choose_text(&self) -> String {
+        match active(&self.data) {
+            Some(r) if r.node(&self.data).is_zapret() => match self.preferred_zapret() {
+                Some(preset) => format!("Zapret · {}", preset.label()),
+                None => r.compact(&self.data),
+            },
+            Some(r) => r.compact(&self.data),
+            None => "Выбрать подключение".into(),
+        }
+    }
+    fn current_mtu(&self) -> (u32, bool) {
+        if let Some(m) = self.data.mtu_override {
+            return (m, false);
+        }
+        let adapter_mtu = self.lans.get(self.lan).map(|a| a.mtu).unwrap_or(1500);
+        let base_mtu = self
+            .measured_pmtu
+            .map(|p| p.min(adapter_mtu))
+            .unwrap_or(adapter_mtu);
+        let protocol = active(&self.data)
+            .map(|r| r.node(&self.data).protocol.as_str())
+            .unwrap_or("SOCKS5");
+        (gateway::recommended_mtu(base_mtu, protocol), true)
+    }
+    fn mtu_text(&self) -> String {
+        let (mtu, auto) = self.current_mtu();
+        let mode = if auto { "авто" } else { "ручн." };
+        format!("MTU: {mtu} ({mode}) · Прокси: выкл.")
+    }
+    fn mtu_index(&self) -> usize {
+        self.data
+            .mtu_override
+            .and_then(|m| gateway::MTU_CHOICES.iter().position(|&v| v == m))
+            .map(|i| i + 1)
+            .unwrap_or(0)
+    }
+    fn sub_count(&self) -> usize {
+        self.data.groups.iter().filter(|g| g.url.is_some()).count()
+    }
     fn controls(&self) {
         let w = &self.win;
         let busy = self.task.is_some();
         let running = self.session.is_some();
         let idle = !busy && !running;
         let selected = self.selected.is_some();
+        let builtin = self
+            .selected
+            .is_some_and(|r| r.node(&self.data).is_zapret());
         let subscription = self
             .selected
             .is_some_and(|r| self.data.groups[r.0].url.is_some());
         w.enable(HELP, !busy);
+        w.enable(COPY_DIAG, !busy);
         for id in [
-            CHOOSE, ADAPTER, SEARCH, LIST, REGION, ALIAS, SOURCE, PASTE, FILE, RETRY, INSTALL,
+            CHOOSE, ADAPTER, MTU_MODE, SEARCH, LIST, REGION, ALIAS, SOURCE, PASTE, FILE, RETRY,
+            INSTALL, ELEVATE,
         ] {
             w.enable(id, idle);
         }
-        for id in [SINGLE, PROBE, SELECT] {
+        for id in [SINGLE, PROBE, SELECT, STAR] {
             w.enable(id, idle && selected);
         }
-        w.enable(PING, idle && selected);
+        if let Some(row) = self.selected {
+            w.set(
+                STAR,
+                if is_favorite(&self.data, row) {
+                    "★"
+                } else {
+                    "☆"
+                },
+            );
+        } else {
+            w.set(STAR, "☆");
+        }
+        let retry_game =
+            self.page == Page::Home && self.session.as_ref().and_then(Session::game_mode).is_some();
+        w.set(
+            PING,
+            if retry_game {
+                "Ошибка №5?"
+            } else {
+                "Пинг Fortnite"
+            },
+        );
+        w.enable(
+            PING,
+            !busy && (retry_game || (!running && (selected || self.page == Page::Home))),
+        );
+        w.set(
+            PROBE,
+            if builtin {
+                "Проверить сервисы"
+            } else {
+                "Проверить UDP"
+            },
+        );
+        w.set(
+            SELECT,
+            if builtin {
+                "Выбрать Zapret"
+            } else {
+                "Выбрать сервер"
+            },
+        );
         w.enable(ADD, idle && !self.read_only);
         w.enable(
             SAVE,
             idle && !self.read_only && self.win.send(SOURCE, WM_GETTEXTLENGTH, 0, 0) > 0,
         );
-        w.enable(REMOVE, idle && selected && !self.read_only);
+        for id in [REMOVE, REMOVE_NODE, RENAME] {
+            w.enable(id, idle && selected && !builtin && !self.read_only);
+        }
         w.enable(REFRESH, idle && subscription && !self.read_only);
+        w.enable(REFRESH_ALL, idle && self.sub_count() > 1 && !self.read_only);
         w.enable(UA, idle && (self.page == Page::Add || subscription));
         w.set(
             BACK,
@@ -252,7 +376,15 @@ impl App {
                 "Сравнить"
             },
         );
-        w.enable(COMPARE, selected);
+        w.enable(COMPARE, selected || busy);
+        if self.page == Page::Ping {
+            let show_zapret = self.visible.iter().any(|r| r.node(&self.data).is_zapret());
+            w.enable(TUNE, idle && show_zapret);
+            w.enable(
+                RESTORE,
+                idle && show_zapret && self.data.zapret.and_then(|z| z.previous).is_some(),
+            );
+        }
         w.set(
             ACTION,
             if running {
@@ -277,7 +409,12 @@ impl App {
         let detail = if let Some(row) = self.selected {
             let group = &self.data.groups[row.0];
             self.win.send(UA, CB_SETCURSEL, group.client as _, 0);
-            if self.page == Page::Ping || (group.nodes.len() == 1 && group.url.is_none()) {
+            if let Some(preset) = self
+                .preferred_zapret()
+                .filter(|_| row.node(&self.data).is_zapret())
+            {
+                format!("Zapret · {}", preset.label())
+            } else if self.page == Page::Ping || (group.nodes.len() == 1 && group.url.is_none()) {
                 row.compact(&self.data)
             } else {
                 let kind = if group.from_json {
@@ -286,16 +423,30 @@ impl App {
                     "Ссылки"
                 };
                 let hwid = if group.url.is_some() { " · HWID" } else { "" };
-                format!(
-                    "{kind}{hwid}   ·   Серверов: {}   ·   {}",
-                    group.nodes.len(),
-                    group.name
-                )
+                let info = group
+                    .usage
+                    .as_ref()
+                    .and_then(|u| u.summary())
+                    .map(|s| format!(" · {s}"))
+                    .unwrap_or_default();
+                format!("{kind}{hwid} · {}: {}{info}", group.name, group.nodes.len())
             }
         } else {
             "Нет подключений. Измените поиск или добавьте сервер.".into()
         };
         self.win.set(DETAIL, &detail);
+        if self.page == Page::Ping && self.task.is_none() {
+            let is_zapret = self
+                .selected
+                .is_some_and(|r| r.node(&self.data).is_zapret());
+            if let Some(note) = self.zapret_note.clone() {
+                if is_zapret {
+                    self.hint(note, false);
+                } else if self.message == note {
+                    self.hint(PING_HINT, false);
+                }
+            }
+        }
         self.controls();
     }
     fn populate(&mut self, wanted: Option<Row>) {
@@ -311,17 +462,23 @@ impl App {
         w.send(LIST, WM_SETREDRAW, 0, 0);
         w.send(LIST, LB_RESETCONTENT, 0, 0);
         for row in &self.visible {
+            let star = if is_favorite(&self.data, *row) {
+                "★ "
+            } else {
+                ""
+            };
             let name = if self.page == Page::Ping {
                 let stat = match self.results.get(row) {
                     Some(Some(s)) => {
                         format!("{} / {} / {} мс / {}%", s.median, s.peak, s.jitter, s.loss)
                     }
+                    Some(None) if row.node(&self.data).is_zapret() => "Нет замера".into(),
                     Some(None) => "Нет ответа".into(),
                     None => "—".into(),
                 };
-                format!("  {stat}     {}", row.label(&self.data))
+                format!("  {stat}     {star}{}", row.label(&self.data))
             } else {
-                format!("  {}", row.title(&self.data))
+                format!("  {star}{}", row.title(&self.data))
             };
             w.send(LIST, LB_ADDSTRING, 0, wide(&name).as_ptr() as _);
         }
@@ -354,6 +511,8 @@ impl App {
                 let mut next = self.data.clone();
                 next.selected_link = Some(r.node(&next).link.clone());
                 self.commit(next)?;
+            } else {
+                self.data.selected_link = Some(r.node(&self.data).link.clone());
             }
             self.navigate(Page::Home);
         }
@@ -363,12 +522,119 @@ impl App {
         if let Some(r) = self.selected {
             let count = self.data.groups[r.0].nodes.len();
             if self.win.confirm(&format!("Удалить всю группу из PSVPN? Серверов: {count}.\nРегистрация устройства у провайдера останется.")){
-                let mut next=self.data.clone();next.groups.remove(r.0);
-                next.selected_link=active(&next).map(|r|r.node(&next).link.clone());
+                let mut next = self.data.clone();
+                next.groups.remove(r.0);
+                let groups = &next.groups;
+                next.favorites
+                    .retain(|f| groups.iter().flat_map(|g| &g.nodes).any(|n| n.link == *f));
+                next.selected_link = active(&next).map(|r| r.node(&next).link.clone());
                 self.commit(next)?;self.results.clear();self.query.clear();self.selected=active(&self.data);self.navigate(Page::Library);
             }
         }
         Ok(())
+    }
+    fn remove_one(&mut self) -> Result<(), String> {
+        if let Some(r) = self.selected {
+            let label = r.label(&self.data).to_owned();
+            let last = self.data.groups[r.0].nodes.len() <= 1;
+            let text = if last {
+                format!("Удалить «{label}» и пустую группу из PSVPN?\nРегистрация устройства у провайдера останется.")
+            } else {
+                format!("Удалить сервер «{label}» из группы?")
+            };
+            if self.win.confirm(&text) {
+                let mut next = self.data.clone();
+                remove_node(&mut next, r);
+                self.commit(next)?;
+                self.results.clear();
+                self.selected = active(&self.data);
+                self.navigate(Page::Library);
+            }
+        }
+        Ok(())
+    }
+    fn rename(&mut self) -> Result<(), String> {
+        if let Some(r) = self.selected {
+            let old = self.data.groups[r.0].name.clone();
+            if let Some(name) = self
+                .win
+                .prompt("Переименовать группу", "Новое название:", &old)
+            {
+                let trimmed = name.trim();
+                if trimmed.is_empty() {
+                    return Ok(());
+                }
+                if trimmed.contains("://") || trimmed.contains('@') {
+                    return Err("Используйте короткое название без ссылок и ключей.".into());
+                }
+                let mut next = self.data.clone();
+                next.groups[r.0].name = trimmed.into();
+                self.commit(next)?;
+                self.populate(self.selected);
+                self.hint("Название группы обновлено.", false);
+            }
+        }
+        Ok(())
+    }
+    fn copy_diagnostics(&mut self) {
+        let (mtu, auto) = self.current_mtu();
+        let proto = active(&self.data)
+            .map(|r| r.node(&self.data).protocol.as_str())
+            .unwrap_or("—");
+        let mut report = format!(
+            "PSVPN {}\r\nNpcap: {}\r\nАдаптеров: {}\r\nПротокол: {}\r\nMTU: {} ({})\r\nСтатус: {}\r\n{}\r\n{}\r\n{}",
+            env!("CARGO_PKG_VERSION"),
+            if self.driver {
+                if self.admin_required {
+                    "установлен (только админ)"
+                } else {
+                    "установлен"
+                }
+            } else {
+                "не найден"
+            },
+            self.lans.len(),
+            proto,
+            mtu,
+            if auto { "авто" } else { "ручной" },
+            if self.status.is_empty() { "выключен" } else { &self.status },
+            self.counts,
+            self.dns_counts,
+            if self.rate.is_empty() { "Скорость: —" } else { &self.rate },
+        );
+        if let Some(details) = self.session.as_ref().and_then(Session::zapret_diagnostics) {
+            report.push_str("\r\n");
+            report.push_str(&details);
+        } else if let Some(preset) = self.preferred_zapret() {
+            report.push_str(&format!("\r\nZapret: {}", preset.label()));
+        }
+        report.push_str(&format!(
+            "\r\nПрава админа: {}",
+            if gateway::is_elevated() {
+                "да"
+            } else {
+                "нет"
+            }
+        ));
+        if let Some(region) = gateway::REGIONS.get(self.region) {
+            report.push_str(&format!("\r\nРегион теста: {}", region.0));
+        }
+        match gateway::system_zapret() {
+            Ok(true) => report.push_str("\r\nСистемный Zapret: запущен"),
+            Ok(false) => report.push_str("\r\nСистемный Zapret: нет"),
+            Err(_) => report.push_str("\r\nСистемный Zapret: не удалось проверить"),
+        }
+        if self.session.is_none() {
+            if let Some(note) = &self.zapret_note {
+                report.push_str("\r\nПоследний отчёт Zapret:\r\n");
+                report.push_str(note);
+            }
+        }
+        if self.win.copy_text(&report) {
+            self.hint("Диагностика скопирована (без ключей и адресов).", false);
+        } else {
+            self.hint("Не удалось скопировать в буфер обмена.", true);
+        }
     }
     fn file(&mut self) -> Result<bool, String> {
         let Some(path) = self.win.pick() else {
@@ -402,9 +668,19 @@ impl App {
             }
             return Ok(());
         }
+        if self.session.is_some() && self.page == Page::Home && id == PING && code == BN_CLICKED {
+            return self.retry_game();
+        }
         if self.session.is_some()
-            && !matches!(id, ACTION | HELP)
+            && !matches!(id, ACTION | HELP | COPY_DIAG | 203 | 205 | 207 | 209)
             && !(id == BACK && self.page == Page::Guide)
+        {
+            return Ok(());
+        }
+        if matches!(id, REMOVE | REMOVE_NODE | RENAME)
+            && self
+                .selected
+                .is_some_and(|r| r.node(&self.data).is_zapret())
         {
             return Ok(());
         }
@@ -423,16 +699,33 @@ impl App {
                 let idx = self.win.send(ADAPTER, CB_GETCURSEL, 0, 0);
                 if idx >= 0 {
                     self.lan = idx as usize;
-                    if let Some(a) = self.lans.get(self.lan) {
-                        self.win
-                            .set(MTU, &format!("MTU: {}    Прокси: выкл.", a.mtu.min(1400)));
+                    self.measured_pmtu = None;
+                    self.win.set(MTU, &self.mtu_text());
+                }
+            }
+            (MTU_MODE, CBN_SELCHANGE) => {
+                let idx = self.win.send(MTU_MODE, CB_GETCURSEL, 0, 0);
+                if idx >= 0 {
+                    let next_override = if idx == 0 {
+                        None
+                    } else {
+                        gateway::MTU_CHOICES.get((idx - 1) as usize).copied()
+                    };
+                    if !self.read_only {
+                        let mut next = self.data.clone();
+                        next.mtu_override = next_override;
+                        self.commit(next)?;
+                    } else {
+                        self.data.mtu_override = next_override;
                     }
+                    self.win.set(MTU, &self.mtu_text());
                 }
             }
             (REGION, CBN_SELCHANGE) => {
                 let idx = self.win.send(REGION, CB_GETCURSEL, 0, 0);
                 if idx >= 0 {
                     self.region = idx as usize;
+                    self.zapret_note = None;
                     self.results.clear();
                     self.populate(self.selected);
                     self.hint("Выберите подключение или сравните все маршруты.", false);
@@ -448,6 +741,35 @@ impl App {
             }),
             (PING, BN_CLICKED) => self.navigate(Page::Ping),
             (REMOVE, BN_CLICKED) => self.remove()?,
+            (REMOVE_NODE, BN_CLICKED) => self.remove_one()?,
+            (RENAME, BN_CLICKED) => self.rename()?,
+            (STAR, BN_CLICKED) => {
+                if let Some(r) = self.selected {
+                    let mut next = self.data.clone();
+                    let added = toggle_favorite(&mut next, r);
+                    if !self.read_only {
+                        self.commit(next)?;
+                    } else {
+                        self.data = next;
+                    }
+                    self.populate(Some(r));
+                    self.hint(
+                        if added {
+                            "Сервер добавлен в избранное."
+                        } else {
+                            "Сервер убран из избранного."
+                        },
+                        false,
+                    );
+                }
+            }
+            (COPY_DIAG, BN_CLICKED) => self.copy_diagnostics(),
+            (203 | 205 | 207 | 209, 0) => {
+                let val = self.win.text(id);
+                if !val.is_empty() && self.win.copy_text(&val) {
+                    self.hint(format!("Скопировано: {val}"), false);
+                }
+            }
             (PASTE, BN_CLICKED) => unsafe {
                 if IsClipboardFormatAvailable(CF_UNICODETEXT) == 0
                     && IsClipboardFormatAvailable(CF_TEXT) == 0
@@ -470,17 +792,34 @@ impl App {
                 }
             }
             (SAVE | REFRESH, BN_CLICKED) => self.import(id == REFRESH)?,
+            (REFRESH_ALL, BN_CLICKED) => self.refresh_all()?,
             (COMPARE | SINGLE, BN_CLICKED) => self.compare(id == SINGLE)?,
+            (TUNE, BN_CLICKED) => self.tune_zapret()?,
+            (RESTORE, BN_CLICKED) => self.restore_zapret()?,
             (PROBE, BN_CLICKED) => {
                 if let Some(r) = self.selected {
                     let node = r.node(&self.data).clone();
-                    self.spawn("Проверяем DNS по UDP…", move |stop, _| {
-                        gateway::check_udp(&node, stop).map(|_| Output::Probe)
-                    });
+                    let options = self.zapret_options(node.is_zapret(), false)?;
+                    let adapter_mtu = self.lans.get(self.lan).map(|a| a.mtu).unwrap_or(1500);
+                    self.spawn(
+                        "Проверяем DNS, NAT и оптимальный MTU…",
+                        move |stop, tx| {
+                            gateway::check_udp(&node, adapter_mtu, options, stop, |note| {
+                                let _ = tx.send(Ok(Output::Note(note)));
+                            })
+                            .map(|(nat, path_mtu, note)| Output::Probe(nat, path_mtu, note))
+                        },
+                    );
                 }
             }
             (ACTION, BN_CLICKED) => self.toggle()?,
             (RETRY, BN_CLICKED) => self.driver_status(0),
+            (ELEVATE, BN_CLICKED) => match gateway::restart_as_admin()? {
+                true => unsafe {
+                    PostMessageW(self.win.hwnd, WM_CLOSE, 0, 0);
+                },
+                false => self.hint("Запуск от имени администратора отменён.", false),
+            },
             (INSTALL, BN_CLICKED) => self.spawn(
                 "Ожидаем завершения установки Npcap…",
                 move |_, _| {
@@ -507,7 +846,7 @@ impl App {
             }
             let id = GetDlgCtrlID(GetFocus());
             let key = msg.wParam as u16;
-            if matches!(id, REGION | UA | ADAPTER)
+            if matches!(id, REGION | UA | ADAPTER | MTU_MODE)
                 && self.win.send(id, CB_GETDROPPEDSTATE, 0, 0) != 0
             {
                 return false;
@@ -552,7 +891,8 @@ pub fn run(check: bool) -> Result<(), String> {
             app.navigate(page);
             if !app.win.valid()
                 || app.win.get(control).is_null()
-                || (page == Page::Library && app.win.send(LIST, LB_GETCOUNT, 0, 0) != 1)
+                || (matches!(page, Page::Library | Page::Ping)
+                    && app.win.send(LIST, LB_GETCOUNT, 0, 0) != 2)
             {
                 return Err("Ошибка проверки интерфейса".into());
             }
@@ -566,6 +906,13 @@ pub fn run(check: bool) -> Result<(), String> {
         while let Some(event) = native::next() {
             match event {
                 Event::Quit => {
+                    if app.session.is_some()
+                        && !app
+                            .win
+                            .confirm("Шлюз сейчас работает. Остановить его и закрыть PSVPN?")
+                    {
+                        continue;
+                    }
                     if let Some(t) = &app.task {
                         t.stop.store(true, Ordering::Release);
                     }
@@ -585,7 +932,8 @@ pub fn run(check: bool) -> Result<(), String> {
                 }
                 Event::Command(id, code) => {
                     if let Err(msg) = app.command(id, code) {
-                        app.hint(msg, true);
+                        let alert = msg != RESTARTING;
+                        app.hint(msg, alert);
                     }
                 }
                 Event::Tick => {
@@ -626,7 +974,7 @@ mod tests {
         app.lans.push(Adapter {
             id: String::new(),
             name: "Ethernet".into(),
-            mtu: 1400,
+            mtu: 1500,
         });
         for width in [610, 474] {
             unsafe {
@@ -651,6 +999,8 @@ mod tests {
                 }
                 if page == Page::Ping {
                     assert_eq!(app.win.send(REGION, CB_GETCOUNT, 0, 0), 16);
+                    assert_ne!(unsafe { IsWindowEnabled(app.win.get(TUNE)) }, 0);
+                    assert_eq!(unsafe { IsWindowEnabled(app.win.get(RESTORE)) }, 0);
                 }
                 if let Some(dir) = std::env::var_os("PSVPN_RENDER_TEST") {
                     app.win.preview(
@@ -665,6 +1015,15 @@ mod tests {
         app.win.set(SEARCH, "no such profile");
         app.command(SEARCH, EN_CHANGE).unwrap();
         assert!(app.selected.is_none());
+        app.win.set(SEARCH, "zapret");
+        app.command(SEARCH, EN_CHANGE).unwrap();
+        assert_eq!(app.selected, Some(Row(1, 0)));
+        assert_eq!(app.win.text(PROBE), "Проверить сервисы");
+        assert_eq!(unsafe { IsWindowEnabled(app.win.get(REMOVE)) }, 0);
+        app.navigate(Page::Ping);
+        assert_eq!(app.visible, vec![Row(1, 0)]);
+        assert_eq!(app.win.text(SELECT), "Выбрать Zapret");
+        app.navigate(Page::Library);
         app.win.set(SEARCH, "Throne");
         app.command(SEARCH, EN_CHANGE).unwrap();
         assert_eq!(app.selected, Some(Row(0, 0)));
@@ -683,10 +1042,65 @@ mod tests {
         app.navigate(Page::Ping);
         assert!(app.win.text(100).contains("Фильтр из списка"));
         assert!(app.win.text(100).contains("Throne"));
+        assert_eq!(unsafe { IsWindowEnabled(app.win.get(TUNE)) }, 0);
         app.navigate(Page::Home);
         assert!(app.query.is_empty());
+        // Apply/restore the synthetic recommendation without touching profiles.dat.
+        app.read_only = true;
+        app.navigate(Page::Ping);
+        let tuning: gateway::ZapretTuning = serde_json::from_str(
+            r#"{
+            "current":{"strategy":"Alt2","game":"Light"},
+            "previous":{"strategy":"General","game":"Standard"},
+            "region":0
+        }"#,
+        )
+        .unwrap();
+        app.apply_zapret(tuning).unwrap();
+        app.populate(active(&app.data));
+        assert!(app.win.text(DETAIL).contains("щадящий"));
+        assert!(app.home_choose_text().contains("ALT2 · UDP щадящий"));
+        assert_ne!(unsafe { IsWindowEnabled(app.win.get(RESTORE)) }, 0);
+        app.zapret_note = Some("Zapret: тест".into());
+        app.win.send(LIST, LB_SETCURSEL, 0, 0);
+        app.selection();
+        let non_zapret_idx = app
+            .visible
+            .iter()
+            .position(|r| !r.node(&app.data).is_zapret())
+            .unwrap();
+        app.win.send(LIST, LB_SETCURSEL, non_zapret_idx, 0);
+        app.selection();
+        assert_eq!(app.message, PING_HINT);
+        app.apply_zapret(tuning.restore().unwrap()).unwrap();
+        app.populate(active(&app.data));
+        assert!(app.win.text(DETAIL).contains("обычный"));
+        assert_eq!(unsafe { IsWindowEnabled(app.win.get(RESTORE)) }, 0);
+        assert!(!app.zapret_allowed);
+        app.read_only = false;
         app.lans.clear();
         app.navigate(Page::Home);
         assert!(!app.win.get(RETRY).is_null() && !app.win.get(ACTION).is_null());
+        app.admin_required = true;
+        app.navigate(Page::Home);
+        assert!(!app.win.get(ELEVATE).is_null() && !app.win.get(ACTION).is_null());
+        app.read_only = true;
+        let mut s = app.data.clone();
+        s.groups.push(store::Group {
+            name: "extra".into(),
+            nodes: vec![crate::profiles::parse("127.0.0.1:1234").unwrap()],
+            url: None,
+            client: 0,
+            from_json: false,
+            utc_ticks: 0,
+            usage: None,
+        });
+        let extra_link = s.groups.last().unwrap().nodes[0].link.clone();
+        s.favorites.push(extra_link.clone());
+        s.groups.pop();
+        let groups = &s.groups;
+        s.favorites
+            .retain(|f| groups.iter().flat_map(|g| &g.nodes).any(|n| n.link == *f));
+        assert!(!s.favorites.contains(&extra_link));
     }
 }

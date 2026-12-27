@@ -15,7 +15,8 @@ use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::ERROR_INSUFFICIENT_BUFFER;
 use windows_sys::Win32::NetworkManagement::IpHelper::{
-    GetExtendedTcpTable, MIB_TCPROW_OWNER_PID, TCP_TABLE_OWNER_PID_LISTENER,
+    GetExtendedTcpTable, GetExtendedUdpTable, MIB_TCPROW_OWNER_PID, MIB_UDPROW_OWNER_PID,
+    TCP_TABLE_OWNER_PID_CONNECTIONS, TCP_TABLE_OWNER_PID_LISTENER, UDP_TABLE_OWNER_PID,
 };
 use windows_sys::Win32::Networking::WinSock::AF_INET;
 use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
@@ -107,7 +108,7 @@ const JOB_ERROR: &str =
     "Windows не разрешила управление дочерним процессом. Запустите PSVPN в обычной сессии Windows.";
 
 impl ChildProcess {
-    fn spawn(mut command: Command, error: &str) -> Result<Self, String> {
+    pub(super) fn spawn(mut command: Command, error: &str) -> Result<Self, String> {
         let raw = unsafe { CreateJobObjectW(null(), null()) };
         if raw.is_null() {
             return Err(JOB_ERROR.into());
@@ -266,39 +267,84 @@ impl Xray {
 
 // Require ownership, too: another process might bind the chosen port first.
 fn listening(pid: u32, port: u16) -> bool {
+    tcp_table(TCP_TABLE_OWNER_PID_LISTENER, |row| {
+        row.dwOwningPid == pid
+            && row.dwLocalAddr.to_ne_bytes() == Ipv4Addr::LOCALHOST.octets()
+            && u16::from_be(row.dwLocalPort as u16) == port
+    })
+}
+
+pub(super) fn loopback_client(
+    port: u16,
+    server: u16,
+    allowed: impl Fn(u32) -> bool,
+) -> Option<u32> {
+    let mut owner = None;
+    tcp_table(TCP_TABLE_OWNER_PID_CONNECTIONS, |row| {
+        if row.dwLocalAddr.to_ne_bytes() == Ipv4Addr::LOCALHOST.octets()
+            && row.dwRemoteAddr == row.dwLocalAddr
+            && u16::from_be(row.dwLocalPort as u16) == port
+            && u16::from_be(row.dwRemotePort as u16) == server
+            && allowed(row.dwOwningPid)
+        {
+            owner = Some(row.dwOwningPid);
+            return true;
+        }
+        false
+    });
+    owner
+}
+
+fn tcp_table(class: i32, matcher: impl FnMut(&MIB_TCPROW_OWNER_PID) -> bool) -> bool {
+    let Some(buf) = owner_table(|data, size| unsafe {
+        GetExtendedTcpTable(data, size, 0, AF_INET.into(), class, 0)
+    }) else {
+        return false;
+    };
+    let count = buf[0] as usize;
+    if count > (buf.len() - 1) * 4 / size_of::<MIB_TCPROW_OWNER_PID>() {
+        return false;
+    }
+    // MIB_TCPTABLE_OWNER_PID is a DWORD count followed by DWORD-aligned rows.
+    let rows = unsafe {
+        std::slice::from_raw_parts(buf[1..].as_ptr().cast::<MIB_TCPROW_OWNER_PID>(), count)
+    };
+    rows.iter().any(matcher)
+}
+
+pub(super) fn owns_udp(port: u16, pid: u32) -> bool {
+    let Some(buf) = owner_table(|data, size| unsafe {
+        GetExtendedUdpTable(data, size, 0, AF_INET.into(), UDP_TABLE_OWNER_PID, 0)
+    }) else {
+        return false;
+    };
+    let count = buf[0] as usize;
+    if count > (buf.len() - 1) * 4 / size_of::<MIB_UDPROW_OWNER_PID>() {
+        return false;
+    }
+    // Same DWORD layout as the TCP table. Reject ambiguous bindings.
+    let rows = unsafe {
+        std::slice::from_raw_parts(buf[1..].as_ptr().cast::<MIB_UDPROW_OWNER_PID>(), count)
+    };
+    let mut matches = rows.iter().filter(|row| {
+        u16::from_be(row.dwLocalPort as u16) == port
+            && (row.dwLocalAddr == 0
+                || row.dwLocalAddr.to_ne_bytes() == Ipv4Addr::LOCALHOST.octets())
+    });
+    matches.next().is_some_and(|row| row.dwOwningPid == pid) && matches.next().is_none()
+}
+
+fn owner_table(query: impl Fn(*mut std::ffi::c_void, &mut u32) -> u32) -> Option<Vec<u32>> {
     let mut size = 4096u32;
     for _ in 0..3 {
         let mut buf = vec![0u32; (size as usize).div_ceil(4)];
-        let rc = unsafe {
-            GetExtendedTcpTable(
-                buf.as_mut_ptr().cast(),
-                &mut size,
-                0,
-                AF_INET.into(),
-                TCP_TABLE_OWNER_PID_LISTENER,
-                0,
-            )
-        };
-        match rc {
+        match query(buf.as_mut_ptr().cast(), &mut size) {
             ERROR_INSUFFICIENT_BUFFER => continue,
-            0 => (),
-            _ => return false,
+            0 => return Some(buf),
+            _ => return None,
         }
-        // MIB_TCPTABLE_OWNER_PID is a DWORD count followed by DWORD-aligned rows.
-        let count = buf[0] as usize;
-        if count > (buf.len() - 1) * 4 / size_of::<MIB_TCPROW_OWNER_PID>() {
-            return false;
-        }
-        let rows = unsafe {
-            std::slice::from_raw_parts(buf[1..].as_ptr().cast::<MIB_TCPROW_OWNER_PID>(), count)
-        };
-        return rows.iter().any(|row| {
-            row.dwOwningPid == pid
-                && row.dwLocalAddr.to_ne_bytes() == Ipv4Addr::LOCALHOST.octets()
-                && u16::from_be(row.dwLocalPort as u16) == port
-        });
     }
-    false
+    None
 }
 
 #[cfg(test)]

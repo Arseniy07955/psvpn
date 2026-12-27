@@ -23,7 +23,10 @@ def build(test):
     for name in ['xray.exe', 'LICENSE', 'README.md']:
         target = OUT / 'vendor/xray' / name
         target.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(ROOT / 'vendor/xray' / name, target)
+        source = ROOT / 'vendor/xray' / name
+        # Another running copy can hold a verified component open for reading.
+        if not target.is_file() or target.read_bytes() != source.read_bytes():
+            shutil.copyfile(source, target)
     exe = OUT / 'PSVPN.exe'
     shutil.copyfile(CACHE / 'target/release/psvpn.exe', exe)
     subprocess.run([exe, '--check-package'], check=True, timeout=30)

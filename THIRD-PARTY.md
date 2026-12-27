@@ -14,6 +14,34 @@
 
 `licenses/Xray.txt` содержит уведомления Go и модулей Xray со ссылками на исходники. Включены оригинальные архивы `xtls/reality` и `gopher-luar` (MPL 2.0), `juju/ratelimit` (LGPLv3 с исключением для линковки). Для `juju/ratelimit` применяются условия и исключение в приложенном LICENSE этого модуля; текст GPLv3 находится в корне сборки. [Исходники Go 1.27.5](https://github.com/golang/go/tree/go1.27.5).
 
+## Zapret (по выбору пользователя)
+
+PSVPN использует адаптированные параметры из [Flowseal/zapret-discord-youtube 2.0.0](https://github.com/Flowseal/zapret-discord-youtube/tree/2.0.0). [Исходная лицензия](https://github.com/Flowseal/zapret-discord-youtube/blob/2.0.0/LICENSE.txt) — MIT. После подтверждения PSVPN отдельно загружает оригинальный архив с `winws2` и Lua из [zapret2](https://github.com/bol-van/zapret2), [Cygwin](https://cygwin.com/licensing.html) и [WinDivert](https://github.com/basil00/WinDivert) (LGPLv3/GPLv2). Эти компоненты в дистрибутив PSVPN не входят.
+
+MIT License
+
+Copyright (c) 2016-2026 bol-van
+
+Copyright (c) 2024-2026 Flowseal
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
 ## Установка
 
 - [NSIS 3.13](https://nsis.sourceforge.io/), Copyright 1999–2026 Contributors. Сжатие zlib, лицензия zlib/libpng. Уведомления: `licenses/NSIS.txt`.

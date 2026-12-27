@@ -11,6 +11,28 @@ use windows_sys::Win32::Networking::WinSock::{AF_INET, SOCKADDR_IN};
 use windows_sys::Win32::System::Registry::{RegGetValueW, HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD};
 use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
 
+pub const MTU_CHOICES: &[u32] = &[1400, 1360, 1320, 1280];
+
+/// Conservative recommended console MTU for the selected adapter and protocol.
+pub fn recommended_mtu(adapter_mtu: u32, protocol: &str) -> u32 {
+    let overhead = if protocol.eq_ignore_ascii_case("HY2") {
+        140
+    } else {
+        100
+    };
+    let cap = if protocol.eq_ignore_ascii_case("HY2") {
+        1360
+    } else {
+        1400
+    };
+    let target = adapter_mtu.saturating_sub(overhead).min(cap);
+    MTU_CHOICES
+        .iter()
+        .copied()
+        .find(|&step| step <= target)
+        .unwrap_or(1280)
+}
+
 #[derive(Clone, Debug)]
 pub struct Adapter {
     pub id: String,
@@ -96,7 +118,7 @@ fn interfaces() -> Result<Vec<Interface>, String> {
                     adapter: Adapter {
                         id,
                         name,
-                        mtu: n.Mtu.min(1400),
+                        mtu: n.Mtu.min(1500),
                     },
                     index: n.Anonymous1.Anonymous.IfIndex,
                     selectable: matches!(n.IfType, IF_TYPE_ETHERNET_CSMACD | IF_TYPE_IEEE80211)
@@ -171,6 +193,48 @@ pub(super) fn validate(id: &str) -> Result<Adapter, String> {
     Ok(adapter)
 }
 
+pub fn npcap_admin_only() -> bool {
+    let mut value = 0u32;
+    let mut bytes = size_of::<u32>() as u32;
+    let result = unsafe {
+        RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            w!(r"SYSTEM\CurrentControlSet\Services\npcap\Parameters"),
+            w!("AdminOnly"),
+            RRF_RT_REG_DWORD,
+            null_mut(),
+            (&mut value as *mut u32).cast(),
+            &mut bytes,
+        )
+    };
+    result == 0 && value != 0
+}
+
+pub fn is_elevated() -> bool {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::Security::{
+        GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY,
+    };
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+    unsafe {
+        let mut token = null_mut();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+            return false;
+        }
+        let mut elevation = TOKEN_ELEVATION::default();
+        let mut returned = 0u32;
+        let ok = GetTokenInformation(
+            token,
+            TokenElevation,
+            (&mut elevation as *mut TOKEN_ELEVATION).cast(),
+            size_of::<TOKEN_ELEVATION>() as u32,
+            &mut returned,
+        );
+        CloseHandle(token);
+        ok != 0 && elevation.TokenIsElevated != 0
+    }
+}
+
 pub fn driver_installed() -> bool {
     driver_path().is_some()
 }
@@ -219,6 +283,17 @@ mod tests {
         assert!(!overlaps(Ipv4Addr::new(10, 7, 0, 1), 16));
         assert!(!overlaps(Ipv4Addr::UNSPECIFIED, 0));
         assert!(!overlaps(Ipv4Addr::LOCALHOST, 255));
+    }
+
+    #[test]
+    fn recommended_mtu_accounts_for_protocol_and_adapter() {
+        assert_eq!(recommended_mtu(1500, "SOCKS5"), 1400);
+        assert_eq!(recommended_mtu(1500, "VLESS"), 1400);
+        assert_eq!(recommended_mtu(1500, "HY2"), 1360);
+        assert_eq!(recommended_mtu(1492, "VLESS"), 1360);
+        assert_eq!(recommended_mtu(1492, "HY2"), 1320);
+        assert_eq!(recommended_mtu(1420, "HY2"), 1280);
+        assert_eq!(recommended_mtu(1280, "HY2"), 1280);
     }
 
     #[test]

@@ -20,6 +20,9 @@ impl Row {
     }
     pub fn title(self, s: &Store) -> String {
         let p = self.node(s);
+        if p.is_zapret() {
+            return format!("{}   ·   Без VPN и подписки", p.name);
+        }
         let host = if p.host.contains(':') {
             format!("[{}]", p.host)
         } else {
@@ -34,6 +37,9 @@ impl Row {
     }
     pub fn compact(self, s: &Store) -> String {
         let node = self.node(s);
+        if node.is_zapret() {
+            return format!("{}   ·   Без VPN", node.name);
+        }
         if node.link == "socks5://127.0.0.1:2080" && self.label(s) == "Локальный прокси · Throne"
         {
             "Throne   ·   127.0.0.1:2080".into()
@@ -54,9 +60,45 @@ pub fn initial() -> Result<Store, String> {
             utc_ticks: 0,
             client: 0,
             from_json: false,
+            usage: None,
         }],
         adapter_id: None,
+        mtu_override: None,
+        favorites: vec![],
+        zapret: None,
     })
+}
+
+pub fn is_favorite(s: &Store, row: Row) -> bool {
+    let link = &row.node(s).link;
+    s.favorites.iter().any(|f| f == link)
+}
+
+pub fn toggle_favorite(s: &mut Store, row: Row) -> bool {
+    let link = row.node(s).link.clone();
+    if let Some(pos) = s.favorites.iter().position(|f| f == &link) {
+        s.favorites.remove(pos);
+        false
+    } else {
+        s.favorites.push(link);
+        true
+    }
+}
+
+pub fn remove_node(s: &mut Store, row: Row) -> bool {
+    let removed_link = row.node(s).link.clone();
+    s.favorites.retain(|f| f != &removed_link);
+    let group_removed = if s.groups[row.0].nodes.len() <= 1 {
+        s.groups.remove(row.0);
+        true
+    } else {
+        s.groups[row.0].nodes.remove(row.1);
+        false
+    };
+    if s.selected_link.as_deref() == Some(removed_link.as_str()) {
+        s.selected_link = active(s).map(|r| r.node(s).link.clone());
+    }
+    group_removed
 }
 
 pub fn rows(s: &Store) -> impl Iterator<Item = Row> + '_ {
@@ -69,12 +111,13 @@ pub fn rows(s: &Store) -> impl Iterator<Item = Row> + '_ {
 pub fn active(s: &Store) -> Option<Row> {
     rows(s)
         .find(|r| Some(&r.node(s).link) == s.selected_link.as_ref())
-        .or_else(|| rows(s).next())
+        // Deleting the last VPN or refreshing a feed must not opt into direct Internet.
+        .or_else(|| rows(s).find(|r| !r.node(s).is_zapret()))
 }
 
 pub fn filter(s: &Store, query: &str) -> Vec<Row> {
     let q = query.trim().to_lowercase();
-    rows(s)
+    let mut list: Vec<Row> = rows(s)
         .filter(|r| {
             q.is_empty()
                 || format!(
@@ -86,7 +129,9 @@ pub fn filter(s: &Store, query: &str) -> Vec<Row> {
                 .to_lowercase()
                 .contains(&q)
         })
-        .collect()
+        .collect();
+    list.sort_by_key(|&r| (!is_favorite(s, r), !r.node(s).is_zapret()));
+    list
 }
 
 /// Prepare a replacement in memory. The caller only publishes it after a successful DPAPI write.
@@ -147,6 +192,18 @@ pub fn merge(s: &mut Store, mut group: Group, alias: &str, refresh: Option<usize
 mod tests {
     use super::*;
     #[test]
+    fn builtin_is_searchable_but_never_a_fallback() {
+        let mut s = initial().unwrap();
+        s.add_builtin();
+        assert_eq!(active(&s), Some(Row(0, 0)));
+        assert_eq!(filter(&s, "ZaPrEt"), vec![Row(1, 0)]);
+        assert!(!Row(1, 0).title(&s).contains(":0"));
+        remove_node(&mut s, Row(0, 0));
+        assert_eq!(active(&s), None);
+        s.selected_link = Some(Profile::zapret().link);
+        assert_eq!(active(&s), Some(Row(0, 0)));
+    }
+    #[test]
     fn updating_another_group_preserves_choice() {
         let mut s = initial().unwrap();
         let mut feed = s.groups[0].clone();
@@ -164,5 +221,13 @@ mod tests {
         merge(&mut s, upper, "", None);
         assert_eq!(s.groups.len(), 2);
         assert_eq!(s.groups[0].name, "Европа");
+        let row = Row(0, 0);
+        assert!(toggle_favorite(&mut s, row));
+        assert!(is_favorite(&s, row));
+        let ordered = filter(&s, "");
+        assert_eq!(ordered[0], row);
+        assert!(!toggle_favorite(&mut s, row));
+        assert!(remove_node(&mut s, row));
+        assert_eq!(s.groups.len(), 1);
     }
 }

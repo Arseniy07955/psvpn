@@ -17,6 +17,8 @@ pub(crate) struct Counters {
     pub received: AtomicU64,
     pub queries: AtomicU64,
     pub replies: AtomicU64,
+    pub sent_bytes: AtomicU64,
+    pub received_bytes: AtomicU64,
 }
 
 pub(crate) static COUNTERS: Counters = Counters {
@@ -27,14 +29,30 @@ pub(crate) static COUNTERS: Counters = Counters {
     received: AtomicU64::new(0),
     queries: AtomicU64::new(0),
     replies: AtomicU64::new(0),
+    sent_bytes: AtomicU64::new(0),
+    received_bytes: AtomicU64::new(0),
 };
 
 impl Counters {
-    pub fn datagram(&self, port: u16, outgoing: bool) {
+    pub fn datagram(&self, port: u16, bytes: usize, outgoing: bool) {
         if !matches!(port, 53 | 123) {
-            let counter = if outgoing { &self.sent } else { &self.received };
+            let (counter, byte_counter) = if outgoing {
+                (&self.sent, &self.sent_bytes)
+            } else {
+                (&self.received, &self.received_bytes)
+            };
             counter.fetch_add(1, Relaxed);
+            byte_counter.fetch_add(bytes as u64, Relaxed);
         }
+    }
+
+    pub fn stream(&self, bytes: usize, outgoing: bool) {
+        let byte_counter = if outgoing {
+            &self.sent_bytes
+        } else {
+            &self.received_bytes
+        };
+        byte_counter.fetch_add(bytes as u64, Relaxed);
     }
 
     fn snapshot(&self) -> wire::Snapshot {
@@ -46,6 +64,8 @@ impl Counters {
             received: self.received.load(Relaxed),
             queries: self.queries.load(Relaxed),
             replies: self.replies.load(Relaxed),
+            sent_bytes: self.sent_bytes.load(Relaxed),
+            received_bytes: self.received_bytes.load(Relaxed),
         }
     }
 }
@@ -76,14 +96,18 @@ mod tests {
     fn counts_datagrams_without_dns_or_ntp() {
         let c = Counters::default();
         for port in [53, 123, 9000] {
-            c.datagram(port, true);
-            c.datagram(port, false);
+            c.datagram(port, 120, true);
+            c.datagram(port, 480, false);
         }
+        c.stream(1000, true);
+        c.stream(2000, false);
         assert_eq!(
             c.snapshot(),
             wire::Snapshot {
                 sent: 1,
                 received: 1,
+                sent_bytes: 1120,
+                received_bytes: 2480,
                 ..Default::default()
             }
         );

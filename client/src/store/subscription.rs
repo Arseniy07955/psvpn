@@ -1,6 +1,6 @@
 //! HTTPS subscription policy. Only the transport sees WinHTTP handles; tests
 //! drive the same redirect, response and size checks with in-memory responses.
-use super::winhttp;
+use super::{winhttp, Usage};
 use sha2::{Digest, Sha256};
 use std::{cell::Cell, io::Read, mem::size_of, ptr::null_mut};
 use url::{Position, Url};
@@ -157,7 +157,10 @@ pub(super) fn headers(client: u8, hwid: &str, version: &str) -> (&'static str, S
     )
 }
 
-pub(super) fn download(origin: &Url, client: u8) -> Result<Zeroizing<String>, String> {
+pub(super) fn download(
+    origin: &Url,
+    client: u8,
+) -> Result<(Zeroizing<String>, Option<Usage>), String> {
     let hwid = device_id(origin, machine_guid()?)?;
     let (agent, headers) = headers(client, &hwid, &os_version()?);
     let connection = winhttp::Connection::open(origin, agent)?;
@@ -186,7 +189,7 @@ impl<R> Response<R> {
 pub(super) fn fetch<R: Read>(
     origin: &Url,
     mut get: impl FnMut(&str) -> Result<Response<R>, &'static str>,
-) -> Result<Zeroizing<String>, String> {
+) -> Result<(Zeroizing<String>, Option<Usage>), String> {
     let mut current = origin.clone();
     for redirects in 0..=3 {
         let response = get(&current[Position::BeforePath..Position::AfterQuery])?;
@@ -221,7 +224,10 @@ pub(super) fn fetch<R: Read>(
                 {
                     return Err(LARGE.into());
                 }
-                return read_list(response.body);
+                let usage = response
+                    .values("subscription-userinfo")
+                    .find_map(Usage::parse);
+                return read_list(response.body).map(|body| (body, usage));
             }
             code => {
                 return Err(format!(

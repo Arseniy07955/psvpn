@@ -141,6 +141,7 @@ impl StreamWorker {
                             Some(payload) => {
                                 match stream_tx.write_all(payload.as_slice()).await {
                                     Ok(_) => {
+                                        crate::metrics::COUNTERS.stream(payload.len(), true);
                                         debug!(
                                             "send to proxy: {}: {} -> {} ({} Bytes)",
                                             "TCP", 0, dst, payload.len()
@@ -227,13 +228,16 @@ impl StreamWorker {
                                 Ok(remaining) => {
                                     // If the queue remains size
                                     if remaining >= size {
-                                        if let Err(ref e) =
-                                            tx_locked.forward(dst, src, &buffer[..size])
-                                        {
-                                            warn!(
-                                                "handle receive: {}: {} -> {}: {}",
-                                                "TCP", dst, 0, e
-                                            );
+                                        match tx_locked.forward(dst, src, &buffer[..size]) {
+                                            Ok(()) => {
+                                                crate::metrics::COUNTERS.stream(size, false);
+                                            }
+                                            Err(ref e) => {
+                                                warn!(
+                                                    "handle receive: {}: {} -> {}: {}",
+                                                    "TCP", dst, 0, e
+                                                );
+                                            }
                                         }
                                         is_sent = true;
                                     }
@@ -586,7 +590,7 @@ impl DatagramWorker {
                         let Some((payload, dst)) = message else { break };
                         match time::timeout(Duration::from_secs(2), socks_tx.send_to(&payload, dst)).await {
                             Ok(Ok(size)) => {
-                                crate::metrics::COUNTERS.datagram(dst.port(), true);
+                                crate::metrics::COUNTERS.datagram(dst.port(), size, true);
                                 debug!("send to proxy: UDP: {} -> {} ({} Bytes)", local_port, dst, size);
                             }
                             _ => { warn!("UDP relay send failed"); break; }
@@ -598,7 +602,7 @@ impl DatagramWorker {
                             Err(e) if e.kind() == io::ErrorKind::InvalidData => continue,
                             Err(e) => { debug!("UDP relay closed: {}", e.kind()); break; }
                         };
-                        crate::metrics::COUNTERS.datagram(addr.port(), false);
+                        crate::metrics::COUNTERS.datagram(addr.port(), size, false);
                         debug!("receive from proxy: UDP: {} -> {} ({} Bytes)", addr, local_port, size);
                         if let Err(e) = tx.lock().unwrap().forward(addr, src, &buffer[..size]) {
                             warn!("UDP delivery failed: {}", e);

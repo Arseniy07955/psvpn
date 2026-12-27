@@ -41,10 +41,28 @@ unsafe fn apply_theme(hwnd: HWND, theme: *const u16) {
 }
 
 fn is_combo(id: i32) -> bool {
-    matches!(id, ADAPTER | UA | REGION)
+    matches!(id, ADAPTER | UA | REGION | MTU_MODE)
+}
+fn is_copy_ip(id: i32) -> bool {
+    matches!(id, 203 | 205 | 207 | 209)
 }
 fn is_interactive(id: i32) -> bool {
     is_button(id) || is_combo(id)
+}
+
+#[link(name = "user32")]
+extern "system" {
+    fn OpenClipboard(hwnd: HWND) -> i32;
+    fn CloseClipboard() -> i32;
+    fn EmptyClipboard() -> i32;
+    fn SetClipboardData(format: u32, mem: *mut std::ffi::c_void) -> *mut std::ffi::c_void;
+}
+#[link(name = "kernel32")]
+extern "system" {
+    fn GlobalAlloc(flags: u32, bytes: usize) -> *mut std::ffi::c_void;
+    fn GlobalLock(mem: *mut std::ffi::c_void) -> *mut std::ffi::c_void;
+    fn GlobalUnlock(mem: *mut std::ffi::c_void) -> i32;
+    fn GlobalFree(mem: *mut std::ffi::c_void) -> *mut std::ffi::c_void;
 }
 
 const fn rgb(hex: u32) -> u32 {
@@ -61,7 +79,7 @@ const BORDER: u32 = rgb(0x344c6b);
 const STOP: u32 = rgb(0x99364d);
 const ERROR: u32 = rgb(0xffc499);
 pub const WIDTH: i32 = 610;
-pub const HEIGHT: i32 = 730;
+pub const HEIGHT: i32 = 748;
 pub const LEFT: i32 = 26;
 const STYLE: u32 = WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN | WS_VSCROLL;
 
@@ -219,7 +237,7 @@ unsafe fn button(item: &DRAWITEMSTRUCT) {
     let dc = item.hDC;
     let id = item.CtlID as i32;
     let disabled = item.itemState & ODS_DISABLED != 0;
-    let primary = matches!(id, ACTION | SAVE | SELECT | COMPARE | INSTALL);
+    let primary = matches!(id, ACTION | SAVE | SELECT | COMPARE | INSTALL | ELEVATE);
     let hover = HOVER.get() == id;
     let fill = if disabled {
         PANEL
@@ -449,7 +467,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                     }
                 }
             }
-            if id != 0 && is_interactive(id) && IsWindowEnabled(child) != 0 {
+            if id != 0 && (is_interactive(id) || is_copy_ip(id)) && IsWindowEnabled(child) != 0 {
                 SetCursor(LoadCursorW(null_mut(), IDC_HAND));
                 return 1;
             }
@@ -761,10 +779,18 @@ impl Window {
     }
     pub fn colors(&self, running: bool, alert: bool) {
         unsafe {
-            RUNNING.set(running);
-            ALERT.set(alert);
-            for id in [ACTION, STATUS, HINT] {
-                let h = self.get(id);
+            let prev_running = RUNNING.replace(running);
+            let prev_alert = ALERT.replace(alert);
+            if prev_running != running {
+                for id in [ACTION, STATUS] {
+                    let h = self.get(id);
+                    if !h.is_null() {
+                        InvalidateRect(h, null(), 1);
+                    }
+                }
+            }
+            if prev_alert != alert {
+                let h = self.get(HINT);
                 if !h.is_null() {
                     InvalidateRect(h, null(), 1);
                 }
@@ -873,7 +899,8 @@ impl Window {
             SS_ENDELLIPSIS | SS_CENTERIMAGE
         } else {
             SS_LEFT
-        } | if id == DNS_COUNTS { SS_RIGHT } else { 0 };
+        } | if id == DNS_COUNTS { SS_RIGHT } else { 0 }
+            | if is_copy_ip(id) { SS_NOTIFY } else { 0 };
         self.child(id, w!("STATIC"), text, style | SS_NOPREFIX, r, font);
     }
     pub fn btn(&mut self, id: i32, text: &str, r: [i32; 4]) {
@@ -969,6 +996,229 @@ impl Window {
                 w!("PSVPN"),
                 MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2,
             ) == IDYES
+        }
+    }
+    pub fn copy_text(&self, text: &str) -> bool {
+        unsafe {
+            let wide_text = wide(text);
+            let bytes = wide_text.len() * 2;
+            if OpenClipboard(self.hwnd) == 0 {
+                return false;
+            }
+            EmptyClipboard();
+            let mem = GlobalAlloc(0x0002, bytes); // GMEM_MOVEABLE
+            if mem.is_null() {
+                CloseClipboard();
+                return false;
+            }
+            let dst = GlobalLock(mem).cast::<u16>();
+            if dst.is_null() {
+                GlobalFree(mem);
+                CloseClipboard();
+                return false;
+            }
+            std::ptr::copy_nonoverlapping(wide_text.as_ptr(), dst, wide_text.len());
+            GlobalUnlock(mem);
+            let ok = !SetClipboardData(CF_UNICODETEXT, mem).is_null();
+            if !ok {
+                GlobalFree(mem);
+            }
+            CloseClipboard();
+            ok
+        }
+    }
+    pub fn prompt(&self, title: &str, label: &str, initial: &str) -> Option<String> {
+        const EDIT_ID: i32 = 1001;
+        const OK_ID: i32 = 1;
+        const CANCEL_ID: i32 = 2;
+        struct DialogState {
+            done: bool,
+            ok: bool,
+        }
+        unsafe extern "system" fn dlg_proc(
+            hwnd: HWND,
+            msg: u32,
+            wp: WPARAM,
+            lp: LPARAM,
+        ) -> LRESULT {
+            let state = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut DialogState;
+            match msg {
+                WM_CTLCOLORSTATIC => return color(wp as _, WHITE, BG),
+                WM_CTLCOLOREDIT => return color(wp as _, WHITE, PANEL),
+                WM_ERASEBKGND => {
+                    let mut r = RECT::default();
+                    GetClientRect(hwnd, &mut r);
+                    SetDCBrushColor(wp as _, BG);
+                    FillRect(wp as _, &r, GetStockObject(DC_BRUSH));
+                    return 1;
+                }
+                WM_COMMAND => {
+                    let id = (wp & 0xffff) as i32;
+                    if !state.is_null() && (id == OK_ID || id == CANCEL_ID) {
+                        (*state).ok = id == OK_ID;
+                        (*state).done = true;
+                        return 0;
+                    }
+                }
+                WM_CLOSE if !state.is_null() => {
+                    (*state).done = true;
+                    return 0;
+                }
+                _ => {}
+            }
+            DefWindowProcW(hwnd, msg, wp, lp)
+        }
+        unsafe {
+            let instance = GetModuleHandleW(null());
+            let class = WNDCLASSW {
+                lpfnWndProc: Some(dlg_proc),
+                hInstance: instance,
+                hCursor: LoadCursorW(null_mut(), IDC_ARROW),
+                lpszClassName: w!("PSVPN.Prompt"),
+                ..Default::default()
+            };
+            RegisterClassW(&class);
+            let mut rect = RECT {
+                right: px(380),
+                bottom: px(152),
+                ..Default::default()
+            };
+            let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN;
+            AdjustWindowRectEx(&mut rect, style, 0, 0);
+            let mut parent = RECT::default();
+            GetWindowRect(self.hwnd, &mut parent);
+            let w = rect.right - rect.left;
+            let h = rect.bottom - rect.top;
+            let x = parent.left + ((parent.right - parent.left) - w) / 2;
+            let y = parent.top + ((parent.bottom - parent.top) - h) / 2;
+            let dlg = CreateWindowExW(
+                WS_EX_DLGMODALFRAME,
+                class.lpszClassName,
+                wide(title).as_ptr(),
+                style,
+                x,
+                y,
+                w,
+                h,
+                self.hwnd,
+                null_mut(),
+                instance,
+                null(),
+            );
+            if dlg.is_null() {
+                return None;
+            }
+            DwmSetWindowAttribute(
+                dlg,
+                DWMWA_USE_IMMERSIVE_DARK_MODE as _,
+                (&1i32 as *const i32).cast(),
+                4,
+            );
+            let mut state = DialogState {
+                done: false,
+                ok: false,
+            };
+            SetWindowLongPtrW(dlg, GWLP_USERDATA, &mut state as *mut _ as isize);
+            let font = self.fonts[Font::Body as usize];
+            let lbl = CreateWindowExW(
+                0,
+                w!("STATIC"),
+                wide(label).as_ptr(),
+                WS_CHILD | WS_VISIBLE | SS_LEFT | SS_NOPREFIX,
+                px(18),
+                px(16),
+                px(344),
+                px(24),
+                dlg,
+                null_mut(),
+                instance,
+                null(),
+            );
+            SendMessageW(lbl, WM_SETFONT, font as _, 0);
+            let edit = CreateWindowExW(
+                0,
+                w!("EDIT"),
+                wide(initial).as_ptr(),
+                WS_CHILD | WS_VISIBLE | WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL as u32,
+                px(18),
+                px(44),
+                px(344),
+                px(32),
+                dlg,
+                EDIT_ID as _,
+                instance,
+                null(),
+            );
+            SendMessageW(edit, WM_SETFONT, font as _, 0);
+            SendMessageW(edit, EM_LIMITTEXT, 80, 0);
+            SendMessageW(edit, EM_SETMARGINS, 3, (px(8) * 65537) as _);
+            apply_theme(edit, w!("DarkMode_Explorer"));
+            let ok_btn = CreateWindowExW(
+                0,
+                w!("BUTTON"),
+                w!("Сохранить"),
+                WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON as u32,
+                px(150),
+                px(94),
+                px(108),
+                px(36),
+                dlg,
+                OK_ID as _,
+                instance,
+                null(),
+            );
+            let cancel_btn = CreateWindowExW(
+                0,
+                w!("BUTTON"),
+                w!("Отмена"),
+                WS_CHILD | WS_VISIBLE | WS_TABSTOP,
+                px(266),
+                px(94),
+                px(96),
+                px(36),
+                dlg,
+                CANCEL_ID as _,
+                instance,
+                null(),
+            );
+            for btn in [ok_btn, cancel_btn] {
+                SendMessageW(btn, WM_SETFONT, font as _, 0);
+                apply_theme(btn, w!("DarkMode_Explorer"));
+            }
+            EnableWindow(self.hwnd, 0);
+            ShowWindow(dlg, SW_SHOW);
+            SetFocus(edit);
+            SendMessageW(edit, EM_SETSEL, 0, -1);
+            let mut msg = MSG::default();
+            while !state.done && GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+                if msg.message == WM_KEYDOWN {
+                    if msg.wParam == VK_ESCAPE as usize {
+                        state.done = true;
+                        break;
+                    }
+                    if msg.wParam == VK_RETURN as usize {
+                        state.ok = true;
+                        state.done = true;
+                        break;
+                    }
+                    if msg.wParam == b'A' as usize
+                        && GetFocus() == edit
+                        && GetKeyState(VK_CONTROL as _) < 0
+                    {
+                        SendMessageW(edit, EM_SETSEL, 0, -1);
+                        continue;
+                    }
+                }
+                if IsDialogMessageW(dlg, &msg) == 0 {
+                    TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+            }
+            let result = state.ok.then(|| window_text(edit));
+            EnableWindow(self.hwnd, 1);
+            SetActiveWindow(self.hwnd);
+            DestroyWindow(dlg);
+            result
         }
     }
     pub fn pick(&self) -> Option<std::path::PathBuf> {

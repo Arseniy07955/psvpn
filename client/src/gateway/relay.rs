@@ -1,8 +1,11 @@
-use super::check_cancel;
+use super::{check_cancel, wait_until};
 use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, TcpStream, UdpSocket};
 use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
+use windows_sys::Win32::Networking::WinSock::{
+    WSAEADDRINUSE, WSAECONNREFUSED, WSAECONNRESET, WSAENETRESET, WSAENOBUFS,
+};
 use windows_sys::Win32::Security::Cryptography::{
     BCryptGenRandom, BCRYPT_USE_SYSTEM_PREFERRED_RNG,
 };
@@ -11,7 +14,62 @@ const LOOPBACK: Ipv4Addr = Ipv4Addr::LOCALHOST;
 const TIMEOUT: Duration = Duration::from_millis(2500);
 const POLL: Duration = Duration::from_millis(50);
 const SOCKS_ERROR: &str = "Локальный клиент закрыл соединение или не ответил вовремя.";
-const UDP_ERROR: &str = "Не удалось открыть локальное UDP-реле.";
+
+#[derive(Debug)]
+pub(super) enum ProbeError {
+    Socket(&'static str, io::Error),
+    Other(String),
+}
+
+pub(super) type ProbeResult<T> = Result<T, ProbeError>;
+
+impl ProbeError {
+    pub(super) fn association_lost(&self) -> bool {
+        matches!(self, Self::Socket(_, e) if matches!(e.raw_os_error(),
+            Some(WSAECONNRESET | WSAENETRESET | WSAECONNREFUSED)))
+    }
+
+    fn transient(&self) -> bool {
+        self.association_lost()
+            || matches!(self, Self::Socket(_, e) if retry(e)
+            || matches!(e.raw_os_error(), Some(WSAEADDRINUSE | WSAENOBUFS)))
+    }
+}
+
+impl From<String> for ProbeError {
+    fn from(message: String) -> Self {
+        Self::Other(message)
+    }
+}
+
+impl From<ProbeError> for String {
+    fn from(error: ProbeError) -> Self {
+        match error {
+            ProbeError::Other(message) => message,
+            ProbeError::Socket(stage, e) => match e.raw_os_error() {
+                Some(code) => format!("UDP-реле: {stage} (код Windows {code})."),
+                None => format!("UDP-реле: {stage} ({:?}).", e.kind()),
+            },
+        }
+    }
+}
+
+// Retry a complete diagnostic, never an individual RTT or a game packet.
+// The failed association must be dropped before the next one is opened.
+pub(super) fn with_relay<T>(
+    port: u16,
+    cancel: &AtomicBool,
+    mut probe: impl FnMut(&Relay) -> ProbeResult<T>,
+) -> ProbeResult<T> {
+    let mut attempt = || Relay::open(port, cancel).and_then(|relay| probe(&relay));
+    match attempt() {
+        Err(e) if e.transient() => {
+            wait_until(Instant::now() + Duration::from_millis(80), cancel)?;
+            attempt()
+        }
+        result => result,
+    }
+}
 
 pub(super) fn random_id() -> Result<[u8; 2], String> {
     let mut id = [0; 2];
@@ -89,7 +147,7 @@ pub(super) struct Relay {
 }
 
 impl Relay {
-    pub fn open(port: u16, cancel: &AtomicBool) -> Result<Self, String> {
+    pub fn open(port: u16, cancel: &AtomicBool) -> ProbeResult<Self> {
         check_cancel(cancel)?;
         let deadline = Instant::now() + Duration::from_secs(5);
         let mut tcp =
@@ -99,22 +157,25 @@ impl Relay {
                         "Нет ответа на порту {port}. Запустите клиент и проверьте адрес SOCKS5."
                     )
                 })?;
-        tcp.set_read_timeout(Some(POLL)).map_err(|_| SOCKS_ERROR)?;
+        tcp.set_read_timeout(Some(POLL))
+            .map_err(|_| SOCKS_ERROR.to_owned())?;
         tcp.set_write_timeout(Some(TIMEOUT))
-            .map_err(|_| SOCKS_ERROR)?;
+            .map_err(|_| SOCKS_ERROR.to_owned())?;
         let udp_port = associate(&mut tcp, deadline, cancel)?;
-        let udp = UdpSocket::bind((LOOPBACK, 0)).map_err(|_| UDP_ERROR)?;
-        udp.connect((LOOPBACK, udp_port)).map_err(|_| UDP_ERROR)?;
+        let udp = UdpSocket::bind((LOOPBACK, 0))
+            .map_err(|e| ProbeError::Socket("не удалось занять локальный порт", e))?;
+        udp.connect((LOOPBACK, udp_port))
+            .map_err(|e| ProbeError::Socket("сбой подключения", e))?;
         udp.set_write_timeout(Some(Duration::from_millis(100)))
-            .map_err(|_| UDP_ERROR)?;
+            .map_err(|e| ProbeError::Socket("не удалось задать тайм-аут отправки", e))?;
         Ok(Self { udp, _control: tcp })
     }
 
-    pub fn send(&self, packet: &[u8]) -> Result<(), String> {
+    pub fn send(&self, packet: &[u8]) -> ProbeResult<()> {
         self.udp
             .send(packet)
             .map(|_| ())
-            .map_err(|_| UDP_ERROR.into())
+            .map_err(|e| ProbeError::Socket("сбой отправки", e))
     }
 
     // Only accept replies from the connected relay. Stale echoes and unrelated
@@ -124,8 +185,8 @@ impl Relay {
         start: Instant,
         timeout: Duration,
         cancel: &AtomicBool,
-        valid: impl Fn(&[u8]) -> bool,
-    ) -> Result<Option<Duration>, String> {
+        mut valid: impl FnMut(&[u8]) -> bool,
+    ) -> ProbeResult<Option<Duration>> {
         let mut buf = [0u8; 65535];
         loop {
             check_cancel(cancel)?;
@@ -135,11 +196,11 @@ impl Relay {
             }
             self.udp
                 .set_read_timeout(Some(POLL.min(left)))
-                .map_err(|_| UDP_ERROR)?;
+                .map_err(|e| ProbeError::Socket("не удалось задать тайм-аут приёма", e))?;
             let n = match self.udp.recv(&mut buf) {
                 Ok(n) => n,
                 Err(e) if retry(&e) => continue,
-                Err(_) => return Err(UDP_ERROR.into()),
+                Err(e) => return Err(ProbeError::Socket("сбой приёма", e)),
             };
             let elapsed = start.elapsed();
             if elapsed <= timeout && valid(&buf[..n]) {
@@ -167,28 +228,90 @@ fn dns_reply(query: &[u8; 39], reply: &[u8]) -> bool {
 }
 
 pub(super) fn check_dns(port: u16, cancel: &AtomicBool) -> Result<(), String> {
-    let relay = Relay::open(port, cancel)?;
-    for server in [1, 8] {
-        check_cancel(cancel)?;
-        let query = dns_query(server, random_id()?);
-        if relay.send(&query).is_err() {
-            continue;
+    let received = with_relay(port, cancel, |relay| {
+        for server in [1, 8] {
+            check_cancel(cancel)?;
+            let query = dns_query(server, random_id()?);
+            relay.send(&query)?;
+            let valid = |reply: &[u8]| dns_reply(&query, reply);
+            if relay
+                .receive(Instant::now(), TIMEOUT, cancel, valid)?
+                .is_some()
+            {
+                return Ok(true);
+            }
         }
-        let valid = |reply: &[u8]| dns_reply(&query, reply);
-        if relay
-            .receive(Instant::now(), TIMEOUT, cancel, valid)?
-            .is_some()
-        {
-            return check_cancel(cancel);
-        }
-    }
+        Ok(false)
+    })?;
     check_cancel(cancel)?;
+    if received {
+        return Ok(());
+    }
     Err("Оба DNS не ответили через выбранный сервер. Проверьте поддержку UDP или выберите другой сервер.".into())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn socket_diagnostics_include_only_operation_and_code() {
+        let err = ProbeError::Socket("сбой приёма", io::Error::from_raw_os_error(10054));
+        assert!(err.transient() && err.association_lost());
+        assert_eq!(
+            String::from(err),
+            "UDP-реле: сбой приёма (код Windows 10054)."
+        );
+        let denied = ProbeError::Socket("порт", io::Error::from_raw_os_error(10013));
+        assert!(!denied.transient());
+        let other = ProbeError::Socket("порт", io::Error::other("fixture-secret"));
+        assert!(!String::from(other).contains("fixture-secret"));
+    }
+
+    #[test]
+    fn closed_local_relay_reopens_and_restarts_epic_from_warmup() {
+        use std::net::{SocketAddrV4, TcpListener};
+        let server = TcpListener::bind((LOOPBACK, 0)).unwrap();
+        let port = server.local_addr().unwrap().port();
+        let responder = std::thread::spawn(move || {
+            for attempt in 0..2 {
+                let (mut control, _) = server.accept().unwrap();
+                control
+                    .set_read_timeout(Some(Duration::from_secs(4)))
+                    .unwrap();
+                let mut greeting = [0; 3];
+                control.read_exact(&mut greeting).unwrap();
+                assert_eq!(greeting, [5, 1, 0]);
+                control.write_all(&[5, 0]).unwrap();
+                let mut request = [0; 10];
+                control.read_exact(&mut request).unwrap();
+                assert_eq!(request, [5, 3, 0, 1, 0, 0, 0, 0, 0, 0]);
+                let udp = UdpSocket::bind((LOOPBACK, 0)).unwrap();
+                udp.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+                let mut reply = [5, 0, 0, 1, 127, 0, 0, 1, 0, 0];
+                reply[8..].copy_from_slice(&udp.local_addr().unwrap().port().to_be_bytes());
+                control.write_all(&reply).unwrap();
+                // Lose the first relay after warmup. Windows reports the next
+                // send to its closed port as a reset on the receiving socket.
+                let last = if attempt == 0 { 0 } else { 7 };
+                for sequence in 0..=last {
+                    let mut packet = [0; 32];
+                    let (n, peer) = udp.recv_from(&mut packet).unwrap();
+                    assert_eq!(n, packet.len());
+                    assert_eq!(u16::from_be_bytes([packet[12], packet[13]]), sequence);
+                    udp.send_to(&packet, peer).unwrap();
+                }
+                drop(udp);
+                assert_eq!(control.read(&mut [0]).unwrap(), 0);
+            }
+        });
+        let target = SocketAddrV4::new(LOOPBACK, super::super::epic::PORT);
+        let score = super::super::epic::series(port, target, &AtomicBool::new(false))
+            .unwrap()
+            .expect("second association should complete the series");
+        assert_eq!(score.loss, 0);
+        responder.join().unwrap();
+    }
 
     struct Mock<'a> {
         input: &'a [u8],

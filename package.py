@@ -26,7 +26,9 @@ build.cmd build-env.cmd build-engine.cmd build_client.py
 prepare.py build_support.py notices.py package.py setup.nsi
 client/Cargo.toml client/Cargo.lock client/build.rs
 client/src/main.rs client/src/driver.rs client/src/gateway.rs client/src/profiles.rs client/src/store.rs client/src/ui.rs
-client/src/gateway/epic.rs client/src/gateway/lan.rs client/src/gateway/process.rs client/src/gateway/relay.rs
+client/src/gateway/epic.rs client/src/gateway/lan.rs client/src/gateway/pmtu.rs client/src/gateway/process.rs client/src/gateway/relay.rs client/src/gateway/stun.rs
+client/src/gateway/zapret.rs client/src/gateway/zapret/bridge.rs client/src/gateway/zapret/bundle.rs
+client/src/gateway/zapret/ports.rs client/src/gateway/zapret/probes.rs client/src/gateway/zapret/tune.rs
 client/src/store/file.rs client/src/store/subscription.rs client/src/store/tests.rs client/src/store/winhttp.rs
 client/src/profiles/document.rs client/src/profiles/import.rs client/src/profiles/link.rs client/src/profiles/outbound.rs
 client/src/profiles/tests.rs client/src/profiles/transport.rs
@@ -155,5 +157,17 @@ def build(stage):
 
 
 if __name__ == '__main__':
-    with tempfile.TemporaryDirectory(dir=TEMP) as folder:
-        build(Path(folder))
+    import time
+    folder = Path(tempfile.mkdtemp(dir=TEMP))
+    try:
+        build(folder)
+    finally:
+        for attempt in range(6):
+            try:
+                shutil.rmtree(folder)
+                break
+            except PermissionError:
+                if attempt == 5:
+                    print('Warning: temp folder still locked:', folder)
+                else:
+                    time.sleep(0.4)

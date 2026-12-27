@@ -45,6 +45,7 @@ AGENTS.md
 *.json
 *.yaml
 *.yml
+!.github/workflows/*.yml
 *.txt
 *.conf
 *.ini

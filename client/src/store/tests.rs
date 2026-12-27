@@ -31,6 +31,34 @@ fn rejected<T>(result: Result<T, String>, expected: &str) {
 }
 
 #[test]
+fn builtin_selection_roundtrips_without_importable_link() -> io::Result<()> {
+    let dir = Fixture::new();
+    let path = dir.0.join("test.dat");
+    let mut s = Store::default();
+    s.add_builtin();
+    let link = &s.groups[0].nodes[0].link;
+    assert!(import(link, 0).is_err());
+    s.selected_link = Some(link.clone());
+    s.zapret = Some(serde_json::from_str(
+        r#"{
+        "current":{"strategy":"Alt2","game":"Light"},
+        "previous":{"strategy":"General","game":"Standard"},
+        "region":1
+    }"#,
+    )?);
+    save_to(&path, &s)?;
+    let stored = load_from(&path)?;
+    assert!(stored.groups.is_empty());
+    assert_eq!(stored.selected_link, s.selected_link);
+    assert_eq!(stored.zapret, s.zapret);
+    let restored = stored.zapret.unwrap().restore().unwrap();
+    assert_eq!(restored.current.label(), "General · UDP обычный");
+    assert!(restored.previous.is_none());
+    assert!(!String::from_utf8_lossy(&dpapi(&fs::read(&path)?, false)?).contains("permission"));
+    Ok(())
+}
+
+#[test]
 fn dpapi_roundtrip_and_atomic_replacement() -> io::Result<()> {
     let dir = Fixture::new();
     let path = dir.0.join("test.dat");
@@ -286,4 +314,11 @@ fn flags_and_response_limits() {
     rejected(get(200, "Content-Length: 2097153", &[]), "2 МБ");
     rejected(get(200, "Content-Length: 1", &vec![0; 2097153]), "2 МБ");
     rejected(get(200, "", &[255]), "UTF-8");
+    let usage =
+        Usage::parse("upload=100; download=400; total=1073742324; expire=1798761600").unwrap();
+    assert_eq!(
+        usage.summary().as_deref(),
+        Some("Осталось 1.0 ГБ · до 01.01.2027")
+    );
+    assert!(Usage::parse("garbage=value").is_none());
 }
