@@ -307,15 +307,19 @@ fn obfs(mask: Obj, sing: bool) -> Result<String> {
         mask.only(&["type", "password"])?;
         mask
     } else {
-        mask.only(&["udp", "quicParams"])?;
+        mask.only_in("finalmask", &["udp", "quicParams"])?;
         if !mask.0.contains_key("udp") {
             return Ok(String::new());
         }
-        let [value] = mask.items("udp")? else {
-            return Err(UNSUPPORTED.into());
+        let items = mask.items("udp")?;
+        if items.is_empty() {
+            return Ok(String::new());
+        }
+        let [value] = items else {
+            return Err(unsupported("finalmask", "udp"));
         };
         let item = Obj::new(value)?;
-        item.only(&["type", "settings"])?;
+        item.only_in("udp", &["type", "settings"])?;
         item
     };
     if obfs.text("type")? != "salamander" {
@@ -382,7 +386,7 @@ pub(super) fn xray_hysteria(server: Obj, stream: Obj, v2: bool) -> Result<String
     )?;
     check_benign_sockopt(stream)?;
     let hy = stream.child("hysteriaSettings")?;
-    hy.only(&["version", "auth"])?;
+    hy.only_in("hysteriaSettings", &["version", "auth"])?;
     if stream.text("network")? != "hysteria"
         || server.number("version", 2)? != 2
         || hy.number("version", 2)? != 2
@@ -396,13 +400,30 @@ pub(super) fn xray_hysteria(server: Obj, stream: Obj, v2: bool) -> Result<String
     )?;
     let mask = stream.child("finalmask")?;
     let quic = mask.child("quicParams")?;
-    quic.only(&[
-        "bbrProfile",
-        "brutalUp",
-        "brutalDown",
-        "maxIdleTimeout",
-        "keepAlivePeriod",
-    ])?;
+    quic.only_in(
+        "quicParams",
+        &[
+            "bbrProfile",
+            "brutalUp",
+            "brutalDown",
+            "maxIdleTimeout",
+            "keepAlivePeriod",
+            "debug",
+        ],
+    )?;
+    if quic.enabled("debug")? {
+        return Err(unsupported("quicParams", "debug"));
+    }
+    let timeout = match quic.0.get("maxIdleTimeout") {
+        None => String::new(),
+        Some(serde_json::Value::String(s)) => param("quic_idle_timeout", s),
+        Some(_) => number(quic, "maxIdleTimeout", "quic_idle_timeout")?,
+    };
+    let keepalive = match quic.0.get("keepAlivePeriod") {
+        None => String::new(),
+        Some(serde_json::Value::String(s)) => param("quic_keep_alive_period", s),
+        Some(_) => number(quic, "keepAlivePeriod", "quic_keep_alive_period")?,
+    };
     Ok(
         format!("hy2://{}@{}", escape(password), server.endpoint(false)?)
             + &xray_security(stream, true)?
@@ -410,7 +431,7 @@ pub(super) fn xray_hysteria(server: Obj, stream: Obj, v2: bool) -> Result<String
             + &param("bbr_profile", quic.text("bbrProfile")?)
             + &rate(quic, "brutalUp", "upmbps")?
             + &rate(quic, "brutalDown", "downmbps")?
-            + &number(quic, "maxIdleTimeout", "quic_idle_timeout")?
-            + &number(quic, "keepAlivePeriod", "quic_keep_alive_period")?,
+            + &timeout
+            + &keepalive,
     )
 }

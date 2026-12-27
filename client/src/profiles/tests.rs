@@ -624,4 +624,38 @@ fn json_allowlist_and_document_limits() {
         .err()
         .unwrap();
     assert!(err.contains("sockopt.dialerProxy"), "got: {err}");
+    let balancer = json!({
+        "remarks": "Авто выбор 1",
+        "outbounds": [
+            {"protocol":"vless","tag":"fi-node","settings":{"address":"fi02.node.example","port":8443,"id":ID},"streamSettings":{"network":"tcp","security":"tls"}},
+            {"protocol":"vless","tag":"proxy","settings":{"address":"nl01.node.example","port":8443,"id":ID},"streamSettings":{"network":"tcp","security":"tls"}}
+        ]
+    }).to_string();
+    let nodes = imported(&balancer);
+    assert_eq!(nodes.len(), 2);
+    assert_eq!(nodes[0].name, "Авто выбор 1 · fi-node");
+    assert_eq!(nodes[1].name, "Авто выбор 1 · nl01");
+    let hy_json = json!({
+        "protocol":"hysteria2",
+        "settings":{"version":2,"address":"hy.node.example","port":443},
+        "streamSettings":{
+            "network":"hysteria","security":"tls",
+            "tlsSettings":{"serverName":"hy.node.example"},
+            "hysteriaSettings":{"version":2,"auth":"dummy-hy"},
+            "sockopt":{"tcpNoDelay":true},
+            "finalmask":{"udp":[],"quicParams":{"bbrProfile":"aggressive","maxIdleTimeout":"60s","keepAlivePeriod":"15s","debug":false}}
+        }
+    }).to_string();
+    let hy_nodes = imported(&hy_json);
+    assert_eq!(hy_nodes.len(), 1);
+    let hy_out = outbound(&hy_nodes[0], "hysteria");
+    assert_eq!(
+        hy_out["streamSettings"]["finalmask"]["quicParams"]["maxIdleTimeout"],
+        60
+    );
+    assert_eq!(
+        hy_out["streamSettings"]["finalmask"]["quicParams"]["keepAlivePeriod"],
+        15
+    );
+    assert!(hy_out["streamSettings"]["finalmask"].get("udp").is_none());
 }

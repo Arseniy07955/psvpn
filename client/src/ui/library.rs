@@ -6,6 +6,31 @@ use crate::{
 #[derive(Copy, Clone, PartialEq, Eq, Debug, Hash)]
 pub struct Row(pub usize, pub usize);
 
+fn is_regional_indicator(c: char) -> bool {
+    ('\u{1F1E6}'..='\u{1F1FF}').contains(&c)
+}
+
+fn pretty_label(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len() + 2);
+    let mut chars = raw.chars().peekable();
+    while let Some(c) = chars.next() {
+        out.push(c);
+        if is_regional_indicator(c) {
+            if let Some(&next) = chars.peek() {
+                if is_regional_indicator(next) {
+                    out.push(chars.next().unwrap());
+                    if let Some(&after) = chars.peek() {
+                        if !after.is_whitespace() && !is_regional_indicator(after) {
+                            out.push(' ');
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
 impl Row {
     pub fn node(self, s: &Store) -> &Profile {
         &s.groups[self.0].nodes[self.1]
@@ -33,7 +58,11 @@ impl Row {
         } else {
             &p.protocol
         };
-        format!("{}   ·   {protocol}   ·   {host}:{}", self.label(s), p.port)
+        format!(
+            "{}   ·   {protocol}   ·   {host}:{}",
+            pretty_label(self.label(s)),
+            p.port
+        )
     }
     pub fn compact(self, s: &Store) -> String {
         let node = self.node(s);
@@ -44,7 +73,7 @@ impl Row {
         {
             "Throne   ·   127.0.0.1:2080".into()
         } else {
-            format!("{}   ·   {}", self.label(s), node.protocol)
+            format!("{}   ·   {}", pretty_label(self.label(s)), node.protocol)
         }
     }
 }
@@ -229,5 +258,8 @@ mod tests {
         assert!(!toggle_favorite(&mut s, row));
         assert!(remove_node(&mut s, row));
         assert_eq!(s.groups.len(), 1);
+        assert_eq!(pretty_label("🇷🇺Москва 4"), "🇷🇺 Москва 4");
+        assert_eq!(pretty_label("🇪🇺⚡Авто"), "🇪🇺 ⚡Авто");
+        assert_eq!(pretty_label("🇷🇺 Москва 4"), "🇷🇺 Москва 4");
     }
 }

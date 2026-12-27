@@ -409,17 +409,122 @@ impl List {
         // Ignore routing, DNS, API, listeners and all other top-level sections.
         if let Some(Value::Array(entries)) = obj.0.get("outbounds") {
             let label = obj.label("");
+            let proxy_count = entries
+                .iter()
+                .filter_map(Value::as_object)
+                .filter(|e| is_proxy_outbound(Obj(e)))
+                .count();
             for item in entries {
                 if self.over_limit() {
                     break;
                 }
                 if let Value::Object(entry) = item {
-                    let result = self.outbound(Obj(entry), label);
+                    let obj = Obj(entry);
+                    let suffix = if proxy_count > 1 && !label.is_empty() && !has_own_remarks(obj) {
+                        outbound_suffix(obj)
+                    } else {
+                        String::new()
+                    };
+                    let combined = if !suffix.is_empty() {
+                        let candidate = format!("{label} · {suffix}");
+                        if candidate.encode_utf16().count() <= 96 {
+                            candidate
+                        } else {
+                            label.to_owned()
+                        }
+                    } else {
+                        label.to_owned()
+                    };
+                    let result = self.outbound(obj, &combined);
                     self.record(result);
                 }
             }
         }
         Ok(())
+    }
+}
+
+fn is_proxy_outbound(obj: Obj) -> bool {
+    if let Ok(protocol) = obj.text("protocol") {
+        if !protocol.is_empty() {
+            return matches!(
+                protocol.to_ascii_lowercase().as_str(),
+                "vless" | "socks" | "socks5" | "hy2" | "hysteria" | "hysteria2"
+            );
+        }
+    }
+    if let Ok(kind) = obj.text("type") {
+        return matches!(
+            kind.to_ascii_lowercase().as_str(),
+            "vless" | "socks" | "socks5" | "hy2" | "hysteria2"
+        );
+    }
+    false
+}
+
+fn has_own_remarks(obj: Obj) -> bool {
+    matches!(
+        obj.0.get("remarks"),
+        Some(Value::String(name))
+            if name.encode_utf16().count() <= 96
+                && !name.trim().is_empty()
+                && !name.contains(char::is_control)
+    )
+}
+
+fn outbound_suffix(obj: Obj) -> String {
+    if let Ok(tag) = obj.text("tag") {
+        let tag = tag.trim();
+        let lower = tag.to_ascii_lowercase();
+        let generic = matches!(
+            lower.as_str(),
+            "" | "proxy"
+                | "out"
+                | "outbound"
+                | "vless"
+                | "socks"
+                | "socks5"
+                | "hy2"
+                | "hysteria"
+                | "hysteria2"
+        );
+        if !generic && tag.encode_utf16().count() <= 32 && !tag.contains(char::is_control) {
+            return tag.to_owned();
+        }
+    }
+    let host = obj
+        .child("settings")
+        .ok()
+        .and_then(|s| {
+            s.text("address")
+                .ok()
+                .filter(|h| !h.is_empty())
+                .or_else(|| {
+                    for key in ["vnext", "servers"] {
+                        if let Ok(items) = s.items(key) {
+                            if let Some(first) = items.first().and_then(Value::as_object) {
+                                if let Ok(h) = Obj(first).text("address") {
+                                    if !h.is_empty() {
+                                        return Some(h);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    None
+                })
+        })
+        .or_else(|| obj.text("server").ok().filter(|h| !h.is_empty()))
+        .unwrap_or("");
+    let short = host.split('.').next().unwrap_or(host).trim();
+    if !short.is_empty()
+        && short.encode_utf16().count() <= 32
+        && !short.contains(['@', '?', '=', '%', ':'])
+        && !short.contains(char::is_control)
+    {
+        short.to_owned()
+    } else {
+        String::new()
     }
 }
 
