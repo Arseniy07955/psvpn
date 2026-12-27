@@ -1,4 +1,4 @@
-use super::{alias, escape, outbound, param, Obj, Result, EMPTY, FIELDS, UNSUPPORTED};
+use super::{alias, escape, outbound, param, unsupported, Obj, Result, EMPTY, FIELDS, UNSUPPORTED};
 
 const NEED_TLS: &str =
     "Для VLESS нужен TLS или REALITY, для Hysteria 2 — TLS. Отключать проверку сертификата нельзя.";
@@ -55,20 +55,34 @@ pub(super) fn xray_security(stream: Obj, hy2: bool) -> Result<String> {
     }
     stream.child("realitySettings")?.only(&[])?;
     let tls = stream.child("tlsSettings")?;
-    tls.only(&[
-        "serverName",
-        "fingerprint",
-        "alpn",
-        "allowInsecure",
-        "insecure",
-        "pinnedPeerCertSha256",
-        "show",
-    ])?;
+    tls.only_in(
+        "tlsSettings",
+        &[
+            "serverName",
+            "fingerprint",
+            "alpn",
+            "allowInsecure",
+            "insecure",
+            "pinnedPeerCertSha256",
+            "show",
+            "disableSystemRoot",
+            "enableSessionResumption",
+            "rejectUnknownSni",
+            "minVersion",
+            "maxVersion",
+            "certificates",
+        ],
+    )?;
+    if let Some(certs) = tls.0.get("certificates") {
+        if !certs.as_array().is_some_and(Vec::is_empty) {
+            return Err(unsupported("tlsSettings", "certificates"));
+        }
+    }
     if tls.enabled("allowInsecure")? || tls.enabled("insecure")? {
         return Err(NEED_TLS.into());
     }
     if tls.enabled("show")? {
-        return Err(UNSUPPORTED.into());
+        return Err(unsupported("tlsSettings", "show"));
     }
     let pin = tls.single("pinnedPeerCertSha256")?;
     if tls.0.contains_key("pinnedPeerCertSha256") && pin.is_empty() {
@@ -118,21 +132,50 @@ pub(super) fn sing_security(obj: Obj, hy2: bool) -> Result<String> {
         + &param("sid", reality.text("short_id")?))
 }
 
-fn xray_options<'a>(stream: Obj<'a>, network: &str) -> Result<Obj<'a>> {
-    stream.only(&[
-        "network",
-        "security",
-        "tlsSettings",
-        "realitySettings",
-        "tcpSettings",
-        "rawSettings",
-        "wsSettings",
-        "grpcSettings",
-        "xhttpSettings",
-        "splithttpSettings",
+fn check_benign_sockopt(stream: Obj) -> Result<()> {
+    let sock = stream.child("sockopt")?;
+    sock.only_in(
         "sockopt",
-    ])?;
-    stream.child("sockopt")?.only(&[])?;
+        &[
+            "tcpFastOpen",
+            "tcpNoDelay",
+            "tcpKeepAliveInterval",
+            "tcpKeepAliveIdle",
+            "tcpUserTimeout",
+            "tcpMptcp",
+            "tcpCongestion",
+            "domainStrategy",
+            "mark",
+            "tproxy",
+        ],
+    )?;
+    if sock.0.contains_key("mark") && sock.number("mark", 0)? != 0 {
+        return Err(unsupported("sockopt", "mark"));
+    }
+    if !matches!(sock.text("tproxy")?, "" | "off") {
+        return Err(unsupported("sockopt", "tproxy"));
+    }
+    Ok(())
+}
+
+fn xray_options<'a>(stream: Obj<'a>, network: &str) -> Result<Obj<'a>> {
+    stream.only_in(
+        "streamSettings",
+        &[
+            "network",
+            "security",
+            "tlsSettings",
+            "realitySettings",
+            "tcpSettings",
+            "rawSettings",
+            "wsSettings",
+            "grpcSettings",
+            "xhttpSettings",
+            "splithttpSettings",
+            "sockopt",
+        ],
+    )?;
+    check_benign_sockopt(stream)?;
     let mut options = Obj(&EMPTY);
     for key in ["tcp", "raw", "ws", "grpc", "xhttp", "splithttp"] {
         let child = stream.child(&format!("{key}Settings"))?;
@@ -140,7 +183,7 @@ fn xray_options<'a>(stream: Obj<'a>, network: &str) -> Result<Obj<'a>> {
             continue;
         }
         if outbound::network(key) != network || !options.0.is_empty() {
-            return Err(UNSUPPORTED.into());
+            return Err(unsupported("streamSettings", &format!("{key}Settings")));
         }
         options = child;
     }
@@ -176,7 +219,7 @@ pub(super) fn query(stream: Obj, sing: bool) -> Result<String> {
             } else {
                 let mut allowed = vec!["type", "host", "headers", "path", "mode", "extra"];
                 allowed.extend_from_slice(outbound::XHTTP_TUNING_KEYS);
-                t.only(&allowed)?;
+                t.only_in("xhttpSettings", &allowed)?;
                 if let Some(raw_extra) = t.0.get("extra").filter(|v| !v.is_null()) {
                     let obj = raw_extra.as_object().ok_or(FIELDS)?;
                     extra = outbound::xhttp_extra_from_obj(obj)?;
@@ -326,13 +369,18 @@ pub(super) fn sing_hysteria(obj: Obj) -> Result<String> {
 
 pub(super) fn xray_hysteria(server: Obj, stream: Obj, v2: bool) -> Result<String> {
     server.only(&["address", "port", "version", "auth", "password"])?;
-    stream.only(&[
-        "network",
-        "security",
-        "tlsSettings",
-        "hysteriaSettings",
-        "finalmask",
-    ])?;
+    stream.only_in(
+        "streamSettings",
+        &[
+            "network",
+            "security",
+            "tlsSettings",
+            "hysteriaSettings",
+            "finalmask",
+            "sockopt",
+        ],
+    )?;
+    check_benign_sockopt(stream)?;
     let hy = stream.child("hysteriaSettings")?;
     hy.only(&["version", "auth"])?;
     if stream.text("network")? != "hysteria"

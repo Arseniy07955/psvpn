@@ -28,16 +28,31 @@ fn text_value(v: &Value) -> Result<&str> {
         .ok_or_else(|| FIELDS.into())
 }
 
+fn unsupported(section: &str, key: &str) -> String {
+    let valid_key = !key.is_empty()
+        && key.len() <= 32
+        && key.bytes().all(|b| b.is_ascii_alphabetic() || b == b'_');
+    if valid_key {
+        format!("В JSON есть неподдерживаемые настройки сервера ({section}.{key}). Нужен отдельный сервер без цепочек прокси, файлов и дополнительных заголовков.")
+    } else {
+        UNSUPPORTED.into()
+    }
+}
+
 impl<'a> Obj<'a> {
     fn new(v: &'a Value) -> Result<Self> {
         v.as_object().map(Self).ok_or_else(|| FIELDS.into())
     }
 
-    fn only(self, keys: &[&str]) -> Result<()> {
-        if self.0.keys().any(|k| !keys.contains(&k.as_str())) {
-            return Err(UNSUPPORTED.into());
+    fn only_in(self, section: &str, keys: &[&str]) -> Result<()> {
+        if let Some(bad) = self.0.keys().find(|k| !keys.contains(&k.as_str())) {
+            return Err(unsupported(section, bad));
         }
         Ok(())
+    }
+
+    fn only(self, keys: &[&str]) -> Result<()> {
+        self.only_in("json", keys)
     }
 
     fn child(self, key: &str) -> Result<Self> {
@@ -318,16 +333,24 @@ impl List {
         if !vless && !socks && !matches!(protocol.as_str(), "hy2" | "hysteria" | "hysteria2") {
             return Ok(());
         }
-        obj.only(&[
-            "protocol",
-            "settings",
-            "streamSettings",
-            "tag",
-            "remarks",
-            "mux",
-        ])?;
+        obj.only_in(
+            "outbound",
+            &[
+                "protocol",
+                "settings",
+                "streamSettings",
+                "tag",
+                "remarks",
+                "mux",
+                "sendThrough",
+                "targetStrategy",
+            ],
+        )?;
+        if !obj.text("sendThrough")?.is_empty() {
+            return Err(unsupported("outbound", "sendThrough"));
+        }
         if obj.child("mux")?.enabled("enabled")? {
-            return Err(UNSUPPORTED.into());
+            return Err(unsupported("outbound", "mux"));
         }
         let settings = obj.child("settings")?;
         let stream = obj.child("streamSettings")?;

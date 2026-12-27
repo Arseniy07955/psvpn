@@ -608,4 +608,20 @@ fn json_allowlist_and_document_limits() {
     rejected(parse_list(
         &empty_socks.replace(r#""sockopt":{}"#, r#""sockopt":{"mark":1}"#),
     ));
+    let benign = json!({"protocol":"vless","sendThrough":"","targetStrategy":"AsIs",
+        "settings":{"address":"demo.example","port":443,"id":ID},
+        "streamSettings":{"network":"xhttp","security":"tls",
+            "tlsSettings":{"serverName":"demo.example","disableSystemRoot":false,"certificates":[]},
+            "sockopt":{"tcpNoDelay":true,"tcpFastOpen":false,"mark":0,"tproxy":"off","domainStrategy":"UseIPv4"},
+            "xhttpSettings":{"host":"edge.example","path":"/game","mode":"packet-up","extra":{"downloadSettings":null,"uplinkHTTPMethod":"GET"}}}})
+    .to_string();
+    assert_eq!(imported(&benign).len(), 1);
+    let err = parse_list(&benign.replace(r#""targetStrategy":"AsIs""#, r#""unknownOption":1"#))
+        .err()
+        .unwrap();
+    assert!(err.contains("outbound.unknownOption"), "got: {err}");
+    let err = parse_list(&benign.replace(r#""tcpNoDelay":true"#, r#""dialerProxy":"chain""#))
+        .err()
+        .unwrap();
+    assert!(err.contains("sockopt.dialerProxy"), "got: {err}");
 }

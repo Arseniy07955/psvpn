@@ -220,6 +220,16 @@ pub(super) fn xhttp_extra_field(key: &str, val: &Value) -> Result<Value, String>
 pub(super) fn xhttp_extra_from_obj(obj: &Map<String, Value>) -> Result<Map<String, Value>, String> {
     let mut out = Map::new();
     for (k, v) in obj {
+        if v.is_null() {
+            if k == "downloadSettings"
+                || k == "headers"
+                || k == "xmux"
+                || XHTTP_TUNING_KEYS.contains(&k.as_str())
+            {
+                continue;
+            }
+            return Err(BAD_XHTTP_EXTRA.into());
+        }
         out.insert(k.clone(), xhttp_extra_field(k, v)?);
     }
     Ok(out)
