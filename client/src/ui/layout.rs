@@ -174,10 +174,10 @@ impl App {
                 Page::Ping => REGION,
             }
         };
-        self.win.focus(id);
         if let Some(p) = pending {
-            self.win.start_transition(p, target_rect);
+            self.win.start_transition(p, target_rect, id);
         } else {
+            self.win.focus(id);
             self.win.redraw_all();
             if resize {
                 self.win.reveal();

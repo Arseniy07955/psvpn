@@ -988,6 +988,8 @@ pub fn run(check: bool) -> Result<(), String> {
     }
     unsafe {
         ShowWindow(app.win.hwnd, SW_SHOW);
+        app.win.redraw_all();
+        windows_sys::Win32::Graphics::Gdi::UpdateWindow(app.win.hwnd);
     }
     loop {
         while let Some(event) = native::next() {

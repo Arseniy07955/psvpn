@@ -4,8 +4,8 @@ use std::time::Instant;
 
 pub(super) const TRANSITION_TIMER: usize = 3;
 const FRAME_MS: u32 = 16;
-const FADE_MS: f32 = 190.0;
-const RESIZE_MS: f32 = 230.0;
+const FADE_MS: f32 = 210.0;
+const RESIZE_MS: f32 = 250.0;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Transition {
@@ -203,7 +203,7 @@ unsafe fn ensure_overlay(parent: HWND) -> HWND {
         0,
         w!("PSVPN.Transition"),
         w!(""),
-        WS_CHILD | WS_CLIPSIBLINGS | WS_DISABLED,
+        WS_CHILD | WS_DISABLED,
         0,
         0,
         0,
@@ -371,8 +371,44 @@ impl Window {
         &mut self,
         pending: PendingTransition,
         target_rect: Option<RECT>,
+        focus_id: i32,
     ) {
         unsafe {
+            let overlay = ensure_overlay(self.hwnd);
+            if overlay.is_null() {
+                set_building(false);
+                self.finish_transition(true);
+                return;
+            }
+            // Keep overlay strictly on top and reveal newly built controls behind it
+            // with SWP_NOREDRAW so none can ever pop above the snapshot or flash white.
+            let mut client = RECT::default();
+            GetClientRect(self.hwnd, &mut client);
+            SetWindowPos(
+                overlay,
+                HWND_TOP,
+                0,
+                0,
+                client.right,
+                client.bottom,
+                SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            );
+            for &(child, _) in &self.children {
+                if !child.is_null() {
+                    SetWindowPos(
+                        child,
+                        overlay,
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_NOREDRAW,
+                    );
+                }
+            }
+            if focus_id != 0 {
+                self.focus(focus_id);
+            }
             let new_snap = capture_window(
                 self.hwnd,
                 &self.children,
@@ -385,10 +421,6 @@ impl Window {
                 self.finish_transition(true);
                 return;
             };
-            let overlay = ensure_overlay(self.hwnd);
-            if overlay.is_null() {
-                return;
-            }
             let target_rect = target_rect.unwrap_or(pending.old_rect);
             let resizing = pending.old_rect.left != target_rect.left
                 || pending.old_rect.top != target_rect.top
@@ -424,8 +456,6 @@ impl Window {
                 last_frame,
             }));
             ACTIVE_ANIM.set(true);
-            let mut client = RECT::default();
-            GetClientRect(self.hwnd, &mut client);
             SetWindowPos(
                 overlay,
                 HWND_TOP,

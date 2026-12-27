@@ -35,6 +35,7 @@ use windows_sys::Win32::{
 
 type SetWindowThemeFn = unsafe extern "system" fn(HWND, *const u16, *const u16) -> i32;
 static COMBO_PROC: AtomicUsize = AtomicUsize::new(0);
+static BUTTON_PROC: AtomicUsize = AtomicUsize::new(0);
 
 unsafe fn apply_theme(hwnd: HWND, theme: *const u16) {
     static FN: OnceLock<Option<SetWindowThemeFn>> = OnceLock::new();
@@ -413,6 +414,27 @@ unsafe fn paint_combo(hwnd: HWND, dc: HDC) {
     Polyline(dc, pts.as_ptr(), pts.len() as i32);
     SelectObject(dc, old_pen);
     DeleteObject(pen);
+}
+
+unsafe extern "system" fn button_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if msg == WM_ERASEBKGND {
+        return 1;
+    }
+    let orig = BUTTON_PROC.load(Ordering::Acquire);
+    if orig != 0 {
+        CallWindowProcW(
+            Some(std::mem::transmute::<
+                usize,
+                unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT,
+            >(orig)),
+            hwnd,
+            msg,
+            wp,
+            lp,
+        )
+    } else {
+        DefWindowProcW(hwnd, msg, wp, lp)
+    }
 }
 
 unsafe extern "system" fn combo_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -900,6 +922,9 @@ impl Window {
         }
     }
     pub fn reveal(&self) {
+        if is_animating() {
+            return;
+        }
         self.reveal_control(unsafe { GetDlgCtrlID(GetFocus()) });
     }
     pub fn reveal_control(&self, id: i32) {
@@ -968,11 +993,12 @@ impl Window {
     ) {
         unsafe {
             let [x, y, w, h] = rect;
+            let vis = if is_building() { 0 } else { WS_VISIBLE };
             let child = CreateWindowExW(
                 0,
                 class,
                 wide(text).as_ptr(),
-                WS_CHILD | WS_VISIBLE | style,
+                WS_CHILD | vis | style,
                 px(x),
                 px(y),
                 px(w),
@@ -1025,6 +1051,13 @@ impl Window {
             r,
             Font::Bold,
         );
+        unsafe {
+            let h = self.get(id);
+            let prev = SetWindowLongPtrW(h, GWLP_WNDPROC, button_proc as *const () as isize);
+            if prev != 0 && prev != button_proc as *const () as isize {
+                BUTTON_PROC.store(prev as usize, Ordering::Release);
+            }
+        }
     }
     pub fn edit(&mut self, id: i32, r: [i32; 4], max: usize) {
         let style = if id == SOURCE {
@@ -1340,6 +1373,10 @@ impl Window {
             );
             for btn in [ok_btn, cancel_btn] {
                 SendMessageW(btn, WM_SETFONT, font as _, 0);
+                let prev = SetWindowLongPtrW(btn, GWLP_WNDPROC, button_proc as *const () as isize);
+                if prev != 0 && prev != button_proc as *const () as isize {
+                    BUTTON_PROC.store(prev as usize, Ordering::Release);
+                }
             }
             EnableWindow(self.hwnd, 0);
             ShowWindow(dlg, SW_SHOW);
