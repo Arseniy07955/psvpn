@@ -1,9 +1,244 @@
 use super::{
+    document,
     link::{base64, decode, header_host, host, Options},
     Profile,
 };
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 use uuid::Uuid;
+
+const BAD_XHTTP_EXTRA: &str =
+    "В настройках XHTTP extra есть неподдерживаемые параметры (например, downloadSettings).";
+const XHTTP_RANGE_KEYS: &[&str] = &[
+    "xPaddingBytes",
+    "scMaxEachPostBytes",
+    "scMinPostsIntervalMs",
+    "scStreamUpServerSecs",
+];
+const XHTTP_UINT_KEYS: &[&str] = &["scMaxBufferedPosts", "uplinkChunkSize"];
+const XHTTP_BOOL_KEYS: &[&str] = &["xPaddingObfsMode", "noGRPCHeader", "noSSEHeader"];
+const XHTTP_KEY_FIELDS: &[&str] = &[
+    "xPaddingKey",
+    "xPaddingHeader",
+    "sessionKey",
+    "seqKey",
+    "uplinkDataKey",
+];
+const XMUX_RANGE_KEYS: &[&str] = &[
+    "maxConcurrency",
+    "maxConnections",
+    "cMaxReuseTimes",
+    "hMaxRequestTimes",
+    "hMaxReusableSecs",
+];
+pub(super) const XHTTP_TUNING_KEYS: &[&str] = &[
+    "xPaddingBytes",
+    "xPaddingObfsMode",
+    "xPaddingKey",
+    "xPaddingHeader",
+    "xPaddingPlacement",
+    "xPaddingMethod",
+    "uplinkHTTPMethod",
+    "sessionPlacement",
+    "sessionKey",
+    "seqPlacement",
+    "seqKey",
+    "uplinkDataPlacement",
+    "uplinkDataKey",
+    "uplinkChunkSize",
+    "noGRPCHeader",
+    "noSSEHeader",
+    "scMaxEachPostBytes",
+    "scMinPostsIntervalMs",
+    "scMaxBufferedPosts",
+    "scStreamUpServerSecs",
+    "xmux",
+];
+
+fn valid_uint_token(s: &str) -> Option<u64> {
+    if s.is_empty() || s.len() > 10 || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    s.parse::<u64>().ok().filter(|&n| n <= 1_000_000_000)
+}
+
+fn int_or_range(v: &Value, allow_range: bool, max_val: u64) -> Result<Value, String> {
+    match v {
+        Value::Number(n) => {
+            let x = n
+                .as_u64()
+                .filter(|&x| x <= max_val)
+                .ok_or(BAD_XHTTP_EXTRA)?;
+            Ok(json!(x))
+        }
+        Value::String(s) => {
+            let s = s.trim();
+            if let Some((a, b)) = s.split_once('-') {
+                if !allow_range {
+                    return Err(BAD_XHTTP_EXTRA.into());
+                }
+                let lo = valid_uint_token(a)
+                    .filter(|&x| x <= max_val)
+                    .ok_or(BAD_XHTTP_EXTRA)?;
+                let hi = valid_uint_token(b)
+                    .filter(|&x| x <= max_val)
+                    .ok_or(BAD_XHTTP_EXTRA)?;
+                if lo > hi {
+                    return Err(BAD_XHTTP_EXTRA.into());
+                }
+                Ok(json!(format!("{lo}-{hi}")))
+            } else {
+                let x = valid_uint_token(s)
+                    .filter(|&x| x <= max_val)
+                    .ok_or(BAD_XHTTP_EXTRA)?;
+                Ok(json!(x.to_string()))
+            }
+        }
+        _ => Err(BAD_XHTTP_EXTRA.into()),
+    }
+}
+
+fn valid_http_token(s: &str, max_len: usize, allow_empty: bool) -> bool {
+    if s.is_empty() {
+        return allow_empty;
+    }
+    s.len() <= max_len
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
+pub(super) fn xhttp_header_entry(key: &str, val: &str) -> Result<(String, String), String> {
+    if !valid_http_token(key, 64, false)
+        || val.encode_utf16().count() > 512
+        || val.contains(char::is_control)
+    {
+        return Err(BAD_XHTTP_EXTRA.into());
+    }
+    let val = if key.eq_ignore_ascii_case("Host") {
+        header_host(val)?
+    } else {
+        val.to_owned()
+    };
+    Ok((key.to_owned(), val))
+}
+
+fn xhttp_headers_map(v: &Value) -> Result<Map<String, Value>, String> {
+    let obj = v.as_object().ok_or(BAD_XHTTP_EXTRA)?;
+    if obj.len() > 16 {
+        return Err(BAD_XHTTP_EXTRA.into());
+    }
+    let mut out = Map::new();
+    for (k, val) in obj {
+        let s = val.as_str().ok_or(BAD_XHTTP_EXTRA)?;
+        let (k, s) = xhttp_header_entry(k, s)?;
+        out.insert(k, Value::String(s));
+    }
+    Ok(out)
+}
+
+fn xhttp_xmux(v: &Value) -> Result<Value, String> {
+    let obj = v.as_object().ok_or(BAD_XHTTP_EXTRA)?;
+    let mut out = Map::new();
+    for (k, val) in obj {
+        let clean = if XMUX_RANGE_KEYS.contains(&k.as_str()) {
+            int_or_range(val, true, 1_000_000_000)?
+        } else if k == "hKeepAlivePeriod" {
+            int_or_range(val, false, 86_400)?
+        } else {
+            return Err(BAD_XHTTP_EXTRA.into());
+        };
+        out.insert(k.clone(), clean);
+    }
+    Ok(Value::Object(out))
+}
+
+pub(super) fn xhttp_extra_field(key: &str, val: &Value) -> Result<Value, String> {
+    if key == "headers" {
+        return Ok(Value::Object(xhttp_headers_map(val)?));
+    }
+    if key == "xmux" {
+        return xhttp_xmux(val);
+    }
+    if XHTTP_RANGE_KEYS.contains(&key) {
+        return int_or_range(val, true, 1_000_000_000);
+    }
+    if XHTTP_UINT_KEYS.contains(&key) {
+        return int_or_range(val, false, 1_000_000_000);
+    }
+    if XHTTP_BOOL_KEYS.contains(&key) {
+        return val
+            .as_bool()
+            .map(Value::Bool)
+            .ok_or_else(|| BAD_XHTTP_EXTRA.into());
+    }
+    if XHTTP_KEY_FIELDS.contains(&key) {
+        let s = val.as_str().ok_or(BAD_XHTTP_EXTRA)?;
+        if !valid_http_token(s, 64, true) {
+            return Err(BAD_XHTTP_EXTRA.into());
+        }
+        return Ok(Value::String(s.to_owned()));
+    }
+    let s = val.as_str().ok_or(BAD_XHTTP_EXTRA)?;
+    match key {
+        "uplinkHTTPMethod" => {
+            let m = s.to_ascii_uppercase();
+            if !matches!(
+                m.as_str(),
+                "GET" | "POST" | "PUT" | "PATCH" | "DELETE" | "HEAD" | "OPTIONS"
+            ) {
+                return Err(BAD_XHTTP_EXTRA.into());
+            }
+            Ok(Value::String(m))
+        }
+        "xPaddingPlacement" => {
+            if !matches!(s, "queryInHeader" | "cookie" | "header" | "query") {
+                return Err(BAD_XHTTP_EXTRA.into());
+            }
+            Ok(Value::String(s.to_owned()))
+        }
+        "xPaddingMethod" => {
+            if !matches!(s, "repeat-x" | "tokenish") {
+                return Err(BAD_XHTTP_EXTRA.into());
+            }
+            Ok(Value::String(s.to_owned()))
+        }
+        "sessionPlacement" | "seqPlacement" => {
+            if !matches!(s, "path" | "query" | "header" | "cookie") {
+                return Err(BAD_XHTTP_EXTRA.into());
+            }
+            Ok(Value::String(s.to_owned()))
+        }
+        "uplinkDataPlacement" => {
+            if !matches!(s, "auto" | "body" | "header" | "cookie") {
+                return Err(BAD_XHTTP_EXTRA.into());
+            }
+            Ok(Value::String(s.to_owned()))
+        }
+        _ => Err(BAD_XHTTP_EXTRA.into()),
+    }
+}
+
+pub(super) fn xhttp_extra_from_obj(obj: &Map<String, Value>) -> Result<Map<String, Value>, String> {
+    let mut out = Map::new();
+    for (k, v) in obj {
+        out.insert(k.clone(), xhttp_extra_field(k, v)?);
+    }
+    Ok(out)
+}
+
+pub(super) fn xhttp_extra_from_str(raw: &str) -> Result<Option<Value>, String> {
+    let trimmed = raw.trim();
+    if matches!(trimmed, "" | "{}" | "null") {
+        return Ok(None);
+    }
+    let parsed = document::read(trimmed).map_err(|_| BAD_XHTTP_EXTRA.to_owned())?;
+    let obj = parsed.as_object().ok_or(BAD_XHTTP_EXTRA)?;
+    let out = xhttp_extra_from_obj(obj)?;
+    if out.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(Value::Object(out)))
+    }
+}
 
 pub(super) fn socks(p: &Profile, user: &str, secrets: &mut Vec<String>) -> Result<Value, String> {
     const ERROR: &str = "Для SOCKS5 укажите имя и пароль через двоеточие перед адресом сервера.";
@@ -307,10 +542,12 @@ pub(super) fn vless(
             ) {
                 return Err("В ссылке указан неизвестный режим XHTTP.".into());
             }
-            if !matches!(q.take("extra").as_str(), "" | "{}") {
-                return Err("Нужна ссылка XHTTP без расширенных настроек extra.".into());
+            let extra = xhttp_extra_from_str(&q.take("extra"))?;
+            let mut settings = json!({"host":header_host(&q.take("host"))?, "path":http_path(q.take("path"))?, "mode":mode});
+            if let Some(extra) = extra {
+                settings["extra"] = extra;
             }
-            stream["xhttpSettings"] = json!({"host":header_host(&q.take("host"))?, "path":http_path(q.take("path"))?, "mode":mode});
+            stream["xhttpSettings"] = settings;
         }
         _ => return Err("Для VLESS выберите транспорт TCP, WebSocket, gRPC или XHTTP.".into()),
     }

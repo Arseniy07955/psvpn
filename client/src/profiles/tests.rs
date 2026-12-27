@@ -29,8 +29,38 @@ fn embedded_xray_accepts_generated_configs() {
         return;
     };
     let ws = vless("type=ws&security=tls&sni=node.example&path=%2Fsocket");
+    let xhttp_extra = json!({
+        "headers": {"User-Agent": "PSVPN-Test"},
+        "uplinkHTTPMethod": "GET",
+        "xPaddingBytes": "100-1000",
+        "noGRPCHeader": true,
+        "noSSEHeader": false,
+        "scMaxEachPostBytes": 1000000,
+        "scMinPostsIntervalMs": "10-30",
+        "scMaxBufferedPosts": 30,
+        "scStreamUpServerSecs": "20-80",
+        "uplinkDataPlacement": "cookie",
+        "uplinkDataKey": "session",
+        "uplinkChunkSize": 2048,
+        "xmux": {"maxConcurrency": "16-32", "maxConnections": 0, "cMaxReuseTimes": 0, "hMaxRequestTimes": "600-900", "hMaxReusableSecs": "1800-3000", "hKeepAlivePeriod": 30}
+    });
+    let xhttp_encoded = percent_encoding::utf8_percent_encode(
+        &xhttp_extra.to_string(),
+        percent_encoding::NON_ALPHANUMERIC,
+    )
+    .to_string();
+    let xhttp_link = vless(&format!(
+        "type=xhttp&mode=packet-up&security=tls&sni=node.example&host=cdn.example&path=%2Fgame&extra={xhttp_encoded}"
+    ));
     let obfs = format!("{TUNED}&obfs=salamander&obfs-password=sample");
-    for link in [&ws, HY, TUNED, &obfs, "socks5://127.0.0.1:2080"] {
+    for link in [
+        &ws,
+        &xhttp_link,
+        HY,
+        TUNED,
+        &obfs,
+        "socks5://127.0.0.1:2080",
+    ] {
         let profile = parse(link).unwrap();
         let json = xray_config(&profile, 31555).unwrap();
         let mut child = Command::new(&path)
@@ -422,6 +452,54 @@ fn json_transports_and_escaping() {
         outbound(&nodes[2], "vless")["streamSettings"]["xhttpSettings"]["mode"],
         "packet-up"
     );
+    let extra = json!({
+        "headers": {"User-Agent": "PSVPN-Test"},
+        "uplinkHTTPMethod": "GET",
+        "xPaddingBytes": "100-1000",
+        "noGRPCHeader": true,
+        "scMaxEachPostBytes": 1000000,
+        "scMinPostsIntervalMs": "10-30",
+        "scMaxBufferedPosts": 30,
+        "xmux": {"maxConcurrency": "16-32", "hKeepAlivePeriod": 30}
+    });
+    let from_extra = json!({"protocol":"vless","settings":settings,"streamSettings":{"network":"xhttp","security":"tls","xhttpSettings":{"host":"edge.example","path":"/game","mode":"packet-up","extra":extra}}});
+    let from_flat = json!({"protocol":"vless","settings":settings,"streamSettings":{"network":"xhttp","security":"tls","xhttpSettings":{"host":"edge.example","path":"/game","mode":"packet-up","headers":{"User-Agent":"PSVPN-Test"},"uplinkHTTPMethod":"GET","xPaddingBytes":"100-1000","noGRPCHeader":true,"scMaxEachPostBytes":1000000,"scMinPostsIntervalMs":"10-30","scMaxBufferedPosts":30,"xmux":{"maxConcurrency":"16-32","hKeepAlivePeriod":30}}}});
+    let extra_encoded = percent_encoding::utf8_percent_encode(
+        &extra.to_string(),
+        percent_encoding::NON_ALPHANUMERIC,
+    )
+    .to_string();
+    let link_extra = vless(&format!(
+        "type=xhttp&mode=packet-up&security=tls&host=edge.example&path=%2Fgame&extra={extra_encoded}"
+    ));
+    let mut extra_nodes = imported(&json!([from_extra, from_flat]).to_string());
+    assert_eq!(extra_nodes.len(), 1);
+    let extra_out = outbound(&extra_nodes.remove(0), "vless");
+    assert_eq!(extra_out["streamSettings"]["xhttpSettings"]["extra"], extra);
+    let link_out = outbound(&parse(&link_extra).unwrap(), "vless");
+    assert_eq!(link_out["streamSettings"]["xhttpSettings"]["extra"], extra);
+    // Unsafe extra fields stay rejected in both links and JSON.
+    for bad in [
+        json!({"downloadSettings":{}}),
+        json!({"unknownKey":1}),
+        json!({"uplinkHTTPMethod":"TRACE"}),
+        json!({"xPaddingBytes":"1000-100"}),
+        json!({"scMaxBufferedPosts":-1}),
+        json!({"headers":{"User-Agent":"bad\r\nheader"}}),
+        json!({"xmux":{"unknown":1}}),
+    ] {
+        let enc = percent_encoding::utf8_percent_encode(
+            &bad.to_string(),
+            percent_encoding::NON_ALPHANUMERIC,
+        )
+        .to_string();
+        rejected(parse(&vless(&format!(
+            "type=xhttp&security=tls&extra={enc}"
+        ))));
+        rejected(parse_list(&json!({"protocol":"vless","settings":settings,"streamSettings":{"network":"xhttp","security":"tls","xhttpSettings":{"extra":bad}}}).to_string()));
+    }
+    // Conflicting duplicate key between top-level xhttpSettings and extra is rejected.
+    rejected(parse_list(&json!({"protocol":"vless","settings":settings,"streamSettings":{"network":"xhttp","security":"tls","xhttpSettings":{"uplinkHTTPMethod":"GET","extra":{"uplinkHTTPMethod":"POST"}}}}).to_string()));
 }
 
 #[test]

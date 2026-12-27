@@ -167,26 +167,68 @@ pub(super) fn query(stream: Obj, sing: bool) -> Result<String> {
             query += &param("headerType", header.text("type")?);
         }
         "ws" | "xhttp" => {
+            let mut extra = serde_json::Map::new();
             if network == "ws" {
                 t.only(&["type", "host", "headers", "path", "acceptProxyProtocol"])?;
                 if t.enabled("acceptProxyProtocol")? {
                     return Err(UNSUPPORTED.into());
                 }
             } else {
-                t.only(&["type", "host", "headers", "path", "mode", "extra"])?;
-                t.child("extra")?.only(&[])?;
+                let mut allowed = vec!["type", "host", "headers", "path", "mode", "extra"];
+                allowed.extend_from_slice(outbound::XHTTP_TUNING_KEYS);
+                t.only(&allowed)?;
+                if let Some(raw_extra) = t.0.get("extra").filter(|v| !v.is_null()) {
+                    let obj = raw_extra.as_object().ok_or(FIELDS)?;
+                    extra = outbound::xhttp_extra_from_obj(obj)?;
+                }
+                for key in outbound::XHTTP_TUNING_KEYS {
+                    if let Some(val) = t.0.get(*key).filter(|v| !v.is_null()) {
+                        let clean = outbound::xhttp_extra_field(key, val)?;
+                        if let Some(existing) = extra.get(*key) {
+                            if existing != &clean {
+                                return Err(UNSUPPORTED.into());
+                            }
+                        } else {
+                            extra.insert((*key).to_owned(), clean);
+                        }
+                    }
+                }
                 query += &param("mode", t.text("mode")?);
             }
             let headers = t.child("headers")?;
             let mut host = t.text("host")?;
+            let mut extra_headers = extra
+                .remove("headers")
+                .and_then(|v| v.as_object().cloned())
+                .unwrap_or_default();
             for key in headers.0.keys() {
-                if !key.eq_ignore_ascii_case("Host") {
+                if key.eq_ignore_ascii_case("Host") {
+                    host = alias(host, headers.single(key)?)?;
+                } else if network == "xhttp" {
+                    let (k, v) = outbound::xhttp_header_entry(key, headers.single(key)?)?;
+                    if extra_headers.len() >= 16 && !extra_headers.contains_key(&k) {
+                        return Err(UNSUPPORTED.into());
+                    }
+                    if let Some(existing) = extra_headers.get(&k) {
+                        if existing.as_str() != Some(v.as_str()) {
+                            return Err(UNSUPPORTED.into());
+                        }
+                    } else {
+                        extra_headers.insert(k, serde_json::Value::String(v));
+                    }
+                } else {
                     return Err(UNSUPPORTED.into());
                 }
-                host = alias(host, headers.single(key)?)?;
+            }
+            if !extra_headers.is_empty() {
+                extra.insert("headers".into(), serde_json::Value::Object(extra_headers));
             }
             query += &param("host", host);
             query += &param("path", t.text("path")?);
+            if network == "xhttp" && !extra.is_empty() {
+                let encoded = serde_json::to_string(&extra).map_err(|_| FIELDS.to_owned())?;
+                query += &param("extra", &encoded);
+            }
         }
         "grpc" => {
             t.only(&[
