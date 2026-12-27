@@ -1,0 +1,992 @@
+//! Native controls keep keyboard navigation, clipboard handling and accessibility in Windows.
+use super::*;
+use std::{
+    cell::{Cell, RefCell},
+    collections::VecDeque,
+    mem::size_of,
+    os::windows::ffi::OsStringExt,
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        OnceLock,
+    },
+};
+use windows_sys::Win32::{
+    Graphics::{Dwm::*, Gdi::*},
+    System::{
+        LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW},
+        SystemServices::*,
+    },
+    UI::{
+        Controls::{Dialogs::*, *},
+        HiDpi::{GetDpiForSystem, GetDpiForWindow},
+    },
+};
+
+type SetWindowThemeFn = unsafe extern "system" fn(HWND, *const u16, *const u16) -> i32;
+static COMBO_PROC: AtomicUsize = AtomicUsize::new(0);
+
+unsafe fn apply_theme(hwnd: HWND, theme: *const u16) {
+    static FN: OnceLock<Option<SetWindowThemeFn>> = OnceLock::new();
+    let func = *FN.get_or_init(|| {
+        let lib = LoadLibraryW(w!("uxtheme.dll"));
+        if lib.is_null() {
+            return None;
+        }
+        let proc = GetProcAddress(lib, c"SetWindowTheme".as_ptr().cast());
+        proc.map(|p| std::mem::transmute::<_, SetWindowThemeFn>(p))
+    });
+    if let Some(f) = func {
+        let _ = f(hwnd, theme, null());
+    }
+}
+
+fn is_combo(id: i32) -> bool {
+    matches!(id, ADAPTER | UA | REGION)
+}
+fn is_interactive(id: i32) -> bool {
+    is_button(id) || is_combo(id)
+}
+
+const fn rgb(hex: u32) -> u32 {
+    hex.swap_bytes() >> 8
+}
+const BG: u32 = rgb(0x0b1120);
+const PANEL: u32 = rgb(0x152137);
+const WHITE: u32 = rgb(0xf2f6ff);
+const ACCENT: u32 = rgb(0x9dceff);
+const MUTED: u32 = rgb(0xb8c9e1);
+const PRIMARY: u32 = rgb(0x235ce1);
+const BUTTON: u32 = rgb(0x203859);
+const BORDER: u32 = rgb(0x344c6b);
+const STOP: u32 = rgb(0x99364d);
+const ERROR: u32 = rgb(0xffc499);
+pub const WIDTH: i32 = 610;
+pub const HEIGHT: i32 = 730;
+pub const LEFT: i32 = 26;
+const STYLE: u32 = WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN | WS_VSCROLL;
+
+#[derive(Clone, Copy)]
+pub enum Event {
+    Size,
+    Scroll(i32),
+    Command(i32, u32),
+    Dpi(i32, RECT),
+    Tick,
+    Quit,
+}
+thread_local! {
+    // Window messages can arrive synchronously in the middle of a control update.
+    // Queue user actions, never re-enter the mutable application state from WndProc.
+    static EVENTS: RefCell<VecDeque<Event>> = const { RefCell::new(VecDeque::new()) };
+    static DPI: Cell<i32> = const { Cell::new(96) };
+    static OFFSET: Cell<i32> = const { Cell::new(0) };
+    static HOME: Cell<bool> = const { Cell::new(false) };
+    static ALERT: Cell<bool> = const { Cell::new(false) };
+    static RUNNING: Cell<bool> = const { Cell::new(false) };
+    static HOVER: Cell<i32> = const { Cell::new(0) };
+}
+fn enqueue(e: Event) {
+    EVENTS.with_borrow_mut(|q| q.push_back(e));
+}
+pub fn next() -> Option<Event> {
+    EVENTS.with_borrow_mut(VecDeque::pop_front)
+}
+fn px(v: i32) -> i32 {
+    (v * DPI.get() + 48) / 96
+}
+fn units(v: i32) -> i32 {
+    (v * 96 + DPI.get() / 2) / DPI.get()
+}
+
+unsafe fn color(dc: HDC, fg: u32, bg: u32) -> LRESULT {
+    SetTextColor(dc, fg);
+    SetBkColor(dc, bg);
+    SetDCBrushColor(dc, bg);
+    GetStockObject(DC_BRUSH) as LRESULT
+}
+unsafe fn rounded(dc: HDC, r: RECT, bg: u32, border: u32, radius: i32) {
+    let brush = SelectObject(dc, GetStockObject(DC_BRUSH));
+    let pen = SelectObject(dc, GetStockObject(DC_PEN));
+    SetDCBrushColor(dc, bg);
+    SetDCPenColor(dc, border);
+    RoundRect(
+        dc,
+        r.left,
+        r.top,
+        r.right,
+        r.bottom,
+        px(radius * 2),
+        px(radius * 2),
+    );
+    SelectObject(dc, pen);
+    SelectObject(dc, brush);
+}
+unsafe fn paint(hwnd: HWND, dc: HDC) {
+    let mut r = RECT::default();
+    GetClientRect(hwnd, &mut r);
+    SetDCBrushColor(dc, BG);
+    FillRect(dc, &r, GetStockObject(DC_BRUSH));
+    let offset = px(OFFSET.get());
+    let icon = LoadImageW(
+        GetModuleHandleW(null()),
+        1usize as _,
+        IMAGE_ICON,
+        px(48),
+        px(48),
+        LR_SHARED,
+    );
+    DrawIconEx(
+        dc,
+        px(LEFT),
+        px(23) - offset,
+        icon,
+        px(48),
+        px(48),
+        0,
+        null_mut(),
+        DI_NORMAL,
+    );
+    if HOME.get() {
+        let bounds = RECT {
+            left: px(LEFT),
+            right: r.right - px(LEFT),
+            top: px(246) - offset,
+            bottom: px(505) - offset,
+        };
+        rounded(dc, bounds, PANEL, BORDER, 14);
+        SetDCBrushColor(dc, BORDER);
+        let line = RECT {
+            left: px(46),
+            right: r.right - px(46),
+            top: px(456) - offset,
+            bottom: px(456) - offset + 1,
+        };
+        FillRect(dc, &line, GetStockObject(DC_BRUSH));
+    }
+}
+unsafe fn list_item(item: &DRAWITEMSTRUCT) {
+    let combo = item.CtlType == ODT_COMBOBOX;
+    let (length, read) = if combo {
+        (CB_GETLBTEXTLEN, CB_GETLBTEXT)
+    } else {
+        (LB_GETTEXTLEN, LB_GETTEXT)
+    };
+    let dc = item.hDC;
+    let mut rect = item.rcItem;
+    let selected = item.itemState & ODS_SELECTED != 0;
+    let color = if selected { rgb(0x264e8c) } else { PANEL };
+    SetDCBrushColor(dc, color);
+    FillRect(dc, &rect, GetStockObject(DC_BRUSH));
+    if item.itemID == u32::MAX {
+        return;
+    }
+    let size = SendMessageW(item.hwndItem, length, item.itemID as usize, 0);
+    if size < 0 {
+        return;
+    }
+    let mut text = vec![0u16; size as usize + 1];
+    SendMessageW(
+        item.hwndItem,
+        read,
+        item.itemID as usize,
+        text.as_mut_ptr() as _,
+    );
+    rect.left += px(6);
+    rect.right -= px(4);
+    SetTextColor(
+        dc,
+        if item.itemState & ODS_DISABLED != 0 {
+            MUTED
+        } else {
+            WHITE
+        },
+    );
+    SetBkMode(dc, TRANSPARENT as _);
+    let old = SelectObject(dc, SendMessageW(item.hwndItem, WM_GETFONT, 0, 0) as _);
+    DrawTextW(
+        dc,
+        text.as_ptr(),
+        -1,
+        &mut rect,
+        DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS,
+    );
+    SelectObject(dc, old);
+    if item.itemState & ODS_FOCUS != 0 {
+        DrawFocusRect(dc, &item.rcItem);
+    }
+}
+unsafe fn button(item: &DRAWITEMSTRUCT) {
+    let dc = item.hDC;
+    let id = item.CtlID as i32;
+    let disabled = item.itemState & ODS_DISABLED != 0;
+    let primary = matches!(id, ACTION | SAVE | SELECT | COMPARE | INSTALL);
+    let hover = HOVER.get() == id;
+    let fill = if disabled {
+        PANEL
+    } else if item.itemState & ODS_SELECTED != 0 {
+        rgb(0x15386d)
+    } else if id == ACTION && RUNNING.get() {
+        STOP
+    } else if primary {
+        if hover {
+            rgb(0x3166ec)
+        } else {
+            PRIMARY
+        }
+    } else if hover {
+        rgb(0x2b4b76)
+    } else {
+        BUTTON
+    };
+    let border = if item.itemState & ODS_FOCUS != 0 {
+        WHITE
+    } else if primary {
+        fill
+    } else {
+        BORDER
+    };
+    let mut r = item.rcItem;
+    SetDCBrushColor(dc, BG);
+    FillRect(dc, &r, GetStockObject(DC_BRUSH));
+    rounded(dc, r, fill, border, 9);
+    SetBkMode(dc, TRANSPARENT as _);
+    let mut text = wide(&window_text(item.hwndItem));
+    let old = SelectObject(dc, SendMessageW(item.hwndItem, WM_GETFONT, 0, 0) as _);
+    SetTextColor(
+        dc,
+        if disabled {
+            rgb(0x899cb7)
+        } else if id == REMOVE {
+            rgb(0xffc7ca)
+        } else {
+            WHITE
+        },
+    );
+    r.left += px(8);
+    r.right -= px(8);
+    let mut flags = DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX;
+    if id == CHOOSE {
+        r.left += px(6);
+        let mut arrow = r;
+        arrow.right -= px(6);
+        DrawTextW(dc, wide("›").as_ptr(), -1, &mut arrow, flags | DT_RIGHT);
+        r.right -= px(22);
+    } else {
+        flags |= DT_CENTER;
+    }
+    DrawTextW(dc, text.as_mut_ptr(), -1, &mut r, flags);
+    SelectObject(dc, old);
+}
+
+unsafe fn paint_combo(hwnd: HWND, dc: HDC) {
+    let mut r = RECT::default();
+    GetClientRect(hwnd, &mut r);
+    SetDCBrushColor(dc, BG);
+    FillRect(dc, &r, GetStockObject(DC_BRUSH));
+    let id = GetDlgCtrlID(hwnd);
+    let disabled = IsWindowEnabled(hwnd) == 0;
+    let focused = GetFocus() == hwnd;
+    let dropped = SendMessageW(hwnd, CB_GETDROPPEDSTATE, 0, 0) != 0;
+    let hover = !disabled && HOVER.get() == id;
+    let fill = if disabled {
+        PANEL
+    } else if hover || dropped {
+        rgb(0x2b4b76)
+    } else {
+        PANEL
+    };
+    let border = if focused {
+        WHITE
+    } else if dropped {
+        ACCENT
+    } else {
+        BORDER
+    };
+    rounded(dc, r, fill, border, 9);
+    let cur = SendMessageW(hwnd, CB_GETCURSEL, 0, 0);
+    if cur >= 0 {
+        let len = SendMessageW(hwnd, CB_GETLBTEXTLEN, cur as usize, 0);
+        if len >= 0 {
+            let mut text = vec![0u16; len as usize + 1];
+            SendMessageW(hwnd, CB_GETLBTEXT, cur as usize, text.as_mut_ptr() as _);
+            let mut tr = RECT {
+                left: r.left + px(11),
+                right: r.right - px(30),
+                top: r.top,
+                bottom: r.bottom,
+            };
+            let old = SelectObject(dc, SendMessageW(hwnd, WM_GETFONT, 0, 0) as _);
+            SetBkMode(dc, TRANSPARENT as _);
+            SetTextColor(dc, if disabled { rgb(0x899cb7) } else { WHITE });
+            DrawTextW(
+                dc,
+                text.as_ptr(),
+                -1,
+                &mut tr,
+                DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS,
+            );
+            SelectObject(dc, old);
+        }
+    }
+    let cx = r.right - px(16);
+    let cy = (r.top + r.bottom) / 2;
+    let d = px(4);
+    let pen = CreatePen(
+        PS_SOLID,
+        px(2).max(1),
+        if disabled { rgb(0x899cb7) } else { MUTED },
+    );
+    let old_pen = SelectObject(dc, pen);
+    let pts = [
+        POINT {
+            x: cx - d,
+            y: cy - d / 2,
+        },
+        POINT {
+            x: cx,
+            y: cy + d / 2,
+        },
+        POINT {
+            x: cx + d,
+            y: cy - d / 2,
+        },
+    ];
+    Polyline(dc, pts.as_ptr(), pts.len() as i32);
+    SelectObject(dc, old_pen);
+    DeleteObject(pen);
+}
+
+unsafe extern "system" fn combo_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    match msg {
+        WM_ERASEBKGND => return 1,
+        WM_PAINT => {
+            let mut ps = PAINTSTRUCT::default();
+            let dc = BeginPaint(hwnd, &mut ps);
+            paint_combo(hwnd, dc);
+            EndPaint(hwnd, &ps);
+            return 0;
+        }
+        WM_PRINT | WM_PRINTCLIENT => {
+            paint_combo(hwnd, wp as _);
+            return 0;
+        }
+        WM_SETFOCUS | WM_KILLFOCUS | WM_ENABLE => {
+            InvalidateRect(hwnd, null(), 0);
+        }
+        _ => {}
+    }
+    let orig = COMBO_PROC.load(Ordering::Acquire);
+    let res = if orig != 0 {
+        CallWindowProcW(
+            Some(std::mem::transmute::<
+                usize,
+                unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT,
+            >(orig)),
+            hwnd,
+            msg,
+            wp,
+            lp,
+        )
+    } else {
+        DefWindowProcW(hwnd, msg, wp, lp)
+    };
+    if msg == CB_SETCURSEL {
+        InvalidateRect(hwnd, null(), 0);
+    }
+    res
+}
+
+unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    match msg {
+        WM_ERASEBKGND => return 1,
+        WM_PAINT => {
+            let mut ps = PAINTSTRUCT::default();
+            let dc = BeginPaint(hwnd, &mut ps);
+            paint(hwnd, dc);
+            EndPaint(hwnd, &ps);
+        }
+        WM_PRINTCLIENT => paint(hwnd, wp as _),
+        WM_MEASUREITEM if lp != 0 => {
+            let item = &mut *(lp as *mut MEASUREITEMSTRUCT);
+            item.itemHeight = px(29) as _;
+            return 1;
+        }
+        WM_DRAWITEM if lp != 0 => {
+            let item = &*(lp as *const DRAWITEMSTRUCT);
+            match item.CtlType {
+                ODT_BUTTON => button(item),
+                ODT_COMBOBOX | ODT_LISTBOX => list_item(item),
+                _ => return 0,
+            }
+            return 1;
+        }
+        WM_CTLCOLORSTATIC => {
+            let id = GetDlgCtrlID(lp as HWND);
+            let bg = if (200..220).contains(&id) { PANEL } else { BG };
+            let fg = match id {
+                TITLE | 200 | 203 | 205 | 207 | 209 | 211 => WHITE,
+                HINT if ALERT.get() => ERROR,
+                STATUS if RUNNING.get() => rgb(0x83ebc8),
+                STATUS | COUNTS | DNS_COUNTS | HINT => ACCENT,
+                _ => MUTED,
+            };
+            return color(wp as _, fg, bg);
+        }
+        WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX => return color(wp as _, WHITE, PANEL),
+        WM_SETCURSOR => {
+            let child = wp as HWND;
+            let id = if child != hwnd && GetParent(child) == hwnd {
+                GetDlgCtrlID(child)
+            } else {
+                0
+            };
+            let old = HOVER.replace(id);
+            if old != id {
+                for n in [old, id] {
+                    let target = GetDlgItem(hwnd, n);
+                    if is_interactive(n) && !target.is_null() {
+                        InvalidateRect(target, null(), 0);
+                    }
+                }
+            }
+            if id != 0 && is_interactive(id) && IsWindowEnabled(child) != 0 {
+                SetCursor(LoadCursorW(null_mut(), IDC_HAND));
+                return 1;
+            }
+            return DefWindowProcW(hwnd, msg, wp, lp);
+        }
+        WM_GETMINMAXINFO => {
+            let m = &mut *(lp as *mut MINMAXINFO);
+            m.ptMinTrackSize = POINT {
+                x: px(492),
+                y: px(400),
+            };
+        }
+        WM_DPICHANGED if lp != 0 => {
+            let dpi = (wp & 0xffff) as i32;
+            let rect = *(lp as *const RECT);
+            enqueue(Event::Dpi(dpi, rect));
+            return 0;
+        }
+        WM_SIZE if wp != SIZE_MINIMIZED as usize => enqueue(Event::Size),
+        WM_MOUSEWHEEL => enqueue(Event::Scroll(-((wp >> 16) as i16 as i32) * 54 / 120)),
+        WM_VSCROLL if lp == 0 => {
+            let mut si = SCROLLINFO {
+                cbSize: size_of::<SCROLLINFO>() as _,
+                fMask: SIF_ALL,
+                ..Default::default()
+            };
+            GetScrollInfo(hwnd, SB_VERT, &mut si);
+            let step = match (wp & 0xffff) as i32 {
+                SB_LINEUP => -32,
+                SB_LINEDOWN => 32,
+                SB_PAGEUP => -(si.nPage as i32),
+                SB_PAGEDOWN => si.nPage as i32,
+                SB_THUMBTRACK | SB_THUMBPOSITION => si.nTrackPos - si.nPos,
+                _ => 0,
+            };
+            if step != 0 {
+                enqueue(Event::Scroll(step));
+            }
+        }
+        WM_COMMAND if lp != 0 => enqueue(Event::Command((wp & 0xffff) as i32, (wp >> 16) as u32)),
+        WM_TIMER => enqueue(Event::Tick),
+        WM_CLOSE => enqueue(Event::Quit),
+        _ => return DefWindowProcW(hwnd, msg, wp, lp),
+    }
+    0
+}
+
+unsafe fn window_text(h: HWND) -> String {
+    let len = GetWindowTextLengthW(h);
+    if len <= 0 {
+        return String::new();
+    }
+    let mut buf = vec![0u16; len as usize + 1];
+    let n = GetWindowTextW(h, buf.as_mut_ptr(), buf.len() as _);
+    String::from_utf16_lossy(&buf[..n.max(0) as usize])
+}
+
+#[derive(Clone, Copy)]
+pub enum Font {
+    Body,
+    Bold,
+    Heading,
+    Ip,
+    Title,
+}
+pub struct Window {
+    pub hwnd: HWND,
+    fonts: [HFONT; 5],
+    children: Vec<(HWND, [i32; 4])>,
+    pub width: i32,
+    pub height: i32,
+    extent: i32,
+}
+impl Drop for Window {
+    fn drop(&mut self) {
+        unsafe {
+            DestroyWindow(self.hwnd);
+            for font in self.fonts {
+                DeleteObject(font);
+            }
+        }
+    }
+}
+
+unsafe fn make_fonts() -> [HFONT; 5] {
+    [(15, 400), (15, 600), (18, 600), (21, 600), (24, 600)].map(|(size, weight)| {
+        CreateFontW(
+            -px(size),
+            0,
+            0,
+            0,
+            weight,
+            0,
+            0,
+            0,
+            DEFAULT_CHARSET as _,
+            0,
+            0,
+            CLEARTYPE_QUALITY as _,
+            0,
+            if size == 21 {
+                w!("Consolas")
+            } else {
+                w!("Segoe UI")
+            },
+        )
+    })
+}
+
+impl Window {
+    pub fn new() -> Result<Self, String> {
+        unsafe {
+            DPI.set(GetDpiForSystem().max(96) as i32);
+            let instance = GetModuleHandleW(null());
+            let class = WNDCLASSW {
+                lpfnWndProc: Some(proc),
+                hInstance: instance,
+                hCursor: LoadCursorW(null_mut(), IDC_ARROW),
+                hIcon: LoadIconW(instance, 1usize as _),
+                lpszClassName: w!("PSVPN.Native"),
+                ..Default::default()
+            };
+            if RegisterClassW(&class) == 0 {
+                return Err("Windows не зарегистрировала окно PSVPN.".into());
+            }
+            let mut bounds = RECT {
+                right: px(WIDTH),
+                bottom: px(HEIGHT),
+                ..Default::default()
+            };
+            AdjustWindowRectEx(&mut bounds, STYLE, 0, 0);
+            let mut area = RECT::default();
+            SystemParametersInfoW(SPI_GETWORKAREA, 0, (&mut area as *mut RECT).cast(), 0);
+            let width = (bounds.right - bounds.left).min(area.right - area.left);
+            let height = (bounds.bottom - bounds.top).min(area.bottom - area.top);
+            let hwnd = CreateWindowExW(
+                0,
+                class.lpszClassName,
+                w!("PSVPN"),
+                STYLE,
+                (area.left + area.right - width) / 2,
+                (area.top + area.bottom - height) / 2,
+                width,
+                height,
+                null_mut(),
+                null_mut(),
+                instance,
+                null(),
+            );
+            if hwnd.is_null() {
+                return Err("Windows не создала окно PSVPN.".into());
+            }
+            let win_dpi = GetDpiForWindow(hwnd) as i32;
+            if win_dpi > 0 && win_dpi != DPI.get() {
+                DPI.set(win_dpi);
+                let mut adj = RECT {
+                    right: px(WIDTH),
+                    bottom: px(HEIGHT),
+                    ..Default::default()
+                };
+                AdjustWindowRectEx(&mut adj, STYLE, 0, 0);
+                let w = (adj.right - adj.left).min(area.right - area.left);
+                let h = (adj.bottom - adj.top).min(area.bottom - area.top);
+                SetWindowPos(
+                    hwnd,
+                    null_mut(),
+                    0,
+                    0,
+                    w,
+                    h,
+                    SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            }
+            DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_USE_IMMERSIVE_DARK_MODE as _,
+                (&1i32 as *const i32).cast(),
+                4,
+            );
+            apply_theme(hwnd, w!("DarkMode_Explorer"));
+            let fonts = make_fonts();
+            let mut win = Self {
+                hwnd,
+                fonts,
+                children: vec![],
+                width: WIDTH,
+                height: HEIGHT,
+                extent: HEIGHT,
+            };
+            if fonts.iter().any(|p| p.is_null()) || SetTimer(hwnd, 1, 200, None) == 0 {
+                return Err("Не удалось подготовить окно PSVPN.".into());
+            }
+            win.size();
+            Ok(win)
+        }
+    }
+    pub fn set_dpi(&mut self, dpi: i32, rect: RECT) {
+        if dpi <= 0 || dpi == DPI.get() {
+            return;
+        }
+        unsafe {
+            DPI.set(dpi);
+            let next = make_fonts();
+            if next.iter().all(|p| !p.is_null()) {
+                let old = std::mem::replace(&mut self.fonts, next);
+                for &(child, _) in &self.children {
+                    SendMessageW(child, WM_SETFONT, self.fonts[Font::Body as usize] as _, 0);
+                }
+                for font in old {
+                    DeleteObject(font);
+                }
+            } else {
+                for font in next {
+                    if !font.is_null() {
+                        DeleteObject(font);
+                    }
+                }
+            }
+            SetWindowPos(
+                self.hwnd,
+                null_mut(),
+                rect.left,
+                rect.top,
+                rect.right - rect.left,
+                rect.bottom - rect.top,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+            self.size();
+        }
+    }
+    pub fn size(&mut self) {
+        unsafe {
+            let mut r = RECT::default();
+            GetClientRect(self.hwnd, &mut r);
+            self.width = units(r.right);
+            self.height = units(r.bottom);
+        }
+    }
+    pub fn get(&self, id: i32) -> HWND {
+        unsafe { GetDlgItem(self.hwnd, id) }
+    }
+    pub fn text(&self, id: i32) -> String {
+        unsafe { window_text(self.get(id)) }
+    }
+    pub fn set(&self, id: i32, value: &str) {
+        unsafe {
+            let h = self.get(id);
+            if !h.is_null() && window_text(h) != value {
+                SetWindowTextW(h, wide(value).as_ptr());
+            }
+        }
+    }
+    pub fn focus(&self, id: i32) {
+        unsafe {
+            SetFocus(self.get(id));
+        }
+    }
+    pub fn enable(&self, id: i32, yes: bool) {
+        unsafe {
+            EnableWindow(self.get(id), yes as _);
+        }
+    }
+    pub fn send(&self, id: i32, msg: u32, a: usize, b: isize) -> isize {
+        unsafe { SendMessageW(self.get(id), msg, a, b) }
+    }
+    pub fn clear(&mut self, home: bool, extent: i32) {
+        unsafe {
+            for (h, _) in self.children.drain(..) {
+                DestroyWindow(h);
+            }
+            HOME.set(home);
+            HOVER.set(0);
+            OFFSET.set(0);
+            self.extent = extent;
+            self.scroll(0);
+            self.size();
+        }
+    }
+    pub fn scroll(&self, delta: i32) {
+        unsafe {
+            let si = SCROLLINFO {
+                cbSize: size_of::<SCROLLINFO>() as _,
+                fMask: SIF_PAGE | SIF_RANGE | SIF_POS,
+                nMax: self.extent - 1,
+                nPage: self.height as _,
+                nPos: OFFSET.get() + delta,
+                ..Default::default()
+            };
+            OFFSET.set(SetScrollInfo(self.hwnd, SB_VERT, &si, 1));
+            for &(child, [x, y, w, h]) in &self.children {
+                MoveWindow(child, px(x), px(y - OFFSET.get()), px(w), px(h), 1);
+            }
+            InvalidateRect(self.hwnd, null(), 0);
+        }
+    }
+    pub fn reveal(&self) {
+        unsafe {
+            let h = GetFocus();
+            if let Some((_, [_, y, _, height])) = self.children.iter().find(|(c, _)| *c == h) {
+                let top = y - OFFSET.get();
+                let bottom = top + (*height).min(100);
+                if top < 0 {
+                    self.scroll(top - 12);
+                } else if bottom > self.height {
+                    self.scroll(bottom - self.height + 12);
+                }
+            }
+        }
+    }
+    pub fn colors(&self, running: bool, alert: bool) {
+        unsafe {
+            RUNNING.set(running);
+            ALERT.set(alert);
+            for id in [ACTION, STATUS, HINT] {
+                let h = self.get(id);
+                if !h.is_null() {
+                    InvalidateRect(h, null(), 1);
+                }
+            }
+        }
+    }
+    pub fn hover(&self) {
+        unsafe {
+            let mut p = POINT::default();
+            GetCursorPos(&mut p);
+            let h = WindowFromPoint(p);
+            let id = if GetParent(h) == self.hwnd {
+                GetDlgCtrlID(h)
+            } else {
+                0
+            };
+            let old = HOVER.replace(id);
+            if old != id {
+                for n in [old, id] {
+                    if is_interactive(n) && !self.get(n).is_null() {
+                        InvalidateRect(self.get(n), null(), 0);
+                    }
+                }
+            }
+        }
+    }
+    fn child(
+        &mut self,
+        id: i32,
+        class: *const u16,
+        text: &str,
+        style: u32,
+        rect: [i32; 4],
+        font: Font,
+    ) {
+        unsafe {
+            let [x, y, w, h] = rect;
+            let child = CreateWindowExW(
+                0,
+                class,
+                wide(text).as_ptr(),
+                WS_CHILD | WS_VISIBLE | style,
+                px(x),
+                px(y),
+                px(w),
+                px(h),
+                self.hwnd,
+                id as _,
+                GetModuleHandleW(null()),
+                null(),
+            );
+            self.children.push((child, rect));
+            SendMessageW(child, WM_SETFONT, self.fonts[font as usize] as _, 1);
+        }
+    }
+    pub fn valid(&self) -> bool {
+        self.children.iter().all(|(h, _)| !h.is_null())
+    }
+    #[cfg(test)]
+    pub fn preview(&self, path: &std::path::Path) {
+        unsafe {
+            let width = px(self.width);
+            let height = px(self.height);
+            let dc = CreateCompatibleDC(null_mut());
+            let info = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: size_of::<BITMAPINFOHEADER>() as _,
+                    biWidth: width,
+                    biHeight: -height,
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let mut pixels = null_mut();
+            let bm = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &mut pixels, null_mut(), 0);
+            assert!(!bm.is_null());
+            let old = SelectObject(dc, bm);
+            paint(self.hwnd, dc);
+            for &(child, [x, y, _, _]) in &self.children {
+                let save = SaveDC(dc);
+                SetViewportOrgEx(dc, px(x), px(y), null_mut());
+                SendMessageW(
+                    child,
+                    WM_PRINT,
+                    dc as _,
+                    (PRF_CLIENT | PRF_NONCLIENT | PRF_ERASEBKGND | PRF_CHILDREN) as _,
+                );
+                RestoreDC(dc, save);
+            }
+            GdiFlush();
+            let raw = std::slice::from_raw_parts(pixels as *const u8, (width * height * 4) as _);
+            let mut data = format!("P6\n{width} {height}\n255\n").into_bytes();
+            for p in raw.as_chunks::<4>().0 {
+                data.extend([p[2], p[1], p[0]]);
+            }
+            std::fs::write(path, data).unwrap();
+            SelectObject(dc, old);
+            DeleteObject(bm);
+            DeleteDC(dc);
+        }
+    }
+    pub fn label(&mut self, id: i32, text: &str, r: [i32; 4], font: Font) {
+        let style = if r[3] <= 32 {
+            SS_ENDELLIPSIS | SS_CENTERIMAGE
+        } else {
+            SS_LEFT
+        } | if id == DNS_COUNTS { SS_RIGHT } else { 0 };
+        self.child(id, w!("STATIC"), text, style | SS_NOPREFIX, r, font);
+    }
+    pub fn btn(&mut self, id: i32, text: &str, r: [i32; 4]) {
+        self.child(
+            id,
+            w!("BUTTON"),
+            text,
+            WS_TABSTOP | BS_OWNERDRAW as u32,
+            r,
+            Font::Bold,
+        );
+    }
+    pub fn edit(&mut self, id: i32, r: [i32; 4], max: usize) {
+        let style = if id == SOURCE {
+            WS_VSCROLL | (ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN) as u32
+        } else {
+            ES_AUTOHSCROLL as u32
+        };
+        self.child(
+            id,
+            w!("EDIT"),
+            "",
+            style | WS_BORDER | WS_TABSTOP,
+            r,
+            Font::Body,
+        );
+        unsafe {
+            apply_theme(self.get(id), w!("DarkMode_Explorer"));
+        }
+        self.send(id, EM_LIMITTEXT, max, 0);
+        self.send(id, EM_SETMARGINS, 3, (px(8) * 65537) as _);
+    }
+    pub fn combo(
+        &mut self,
+        id: i32,
+        r: [i32; 4],
+        names: impl IntoIterator<Item = String>,
+        index: usize,
+    ) {
+        self.child(
+            id,
+            w!("COMBOBOX"),
+            "",
+            WS_TABSTOP
+                | WS_VSCROLL
+                | (CBS_DROPDOWNLIST | CBS_HASSTRINGS | CBS_OWNERDRAWFIXED) as u32,
+            r,
+            Font::Body,
+        );
+        let h = self.get(id);
+        unsafe {
+            let prev = SetWindowLongPtrW(h, GWLP_WNDPROC, combo_proc as *const () as isize);
+            if prev != 0 && prev != combo_proc as *const () as isize {
+                COMBO_PROC.store(prev as usize, Ordering::Release);
+            }
+            apply_theme(h, w!("DarkMode_Explorer"));
+            let mut info = COMBOBOXINFO {
+                cbSize: size_of::<COMBOBOXINFO>() as u32,
+                ..Default::default()
+            };
+            if GetComboBoxInfo(h, &mut info) != 0 && !info.hwndList.is_null() {
+                apply_theme(info.hwndList, w!("DarkMode_Explorer"));
+            }
+        }
+        for name in names {
+            self.send(id, CB_ADDSTRING, 0, wide(&name).as_ptr() as _);
+        }
+        self.send(id, CB_SETITEMHEIGHT, usize::MAX, px(29) as _);
+        self.send(id, CB_SETCURSEL, index, 0);
+    }
+    pub fn list(&mut self, r: [i32; 4]) {
+        self.child(
+            LIST,
+            w!("LISTBOX"),
+            "",
+            WS_TABSTOP
+                | WS_BORDER
+                | WS_VSCROLL
+                | (LBS_NOINTEGRALHEIGHT | LBS_NOTIFY | LBS_HASSTRINGS | LBS_OWNERDRAWFIXED) as u32,
+            r,
+            Font::Body,
+        );
+        unsafe {
+            apply_theme(self.get(LIST), w!("DarkMode_Explorer"));
+        }
+        self.send(LIST, LB_SETITEMHEIGHT, 0, px(28) as _);
+    }
+    pub fn confirm(&self, text: &str) -> bool {
+        unsafe {
+            MessageBoxW(
+                self.hwnd,
+                wide(text).as_ptr(),
+                w!("PSVPN"),
+                MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2,
+            ) == IDYES
+        }
+    }
+    pub fn pick(&self) -> Option<std::path::PathBuf> {
+        unsafe {
+            let mut buf = vec![0u16; 32768];
+            let mut file = OPENFILENAMEW {
+                lStructSize: size_of::<OPENFILENAMEW>() as _,
+                hwndOwner: self.hwnd,
+                lpstrFilter: w!("Конфигурация JSON\0*.json\0Все файлы\0*.*\0"),
+                lpstrFile: buf.as_mut_ptr(),
+                nMaxFile: buf.len() as _,
+                Flags: OFN_FILEMUSTEXIST | OFN_NOCHANGEDIR | OFN_DONTADDTORECENT,
+                ..Default::default()
+            };
+            if GetOpenFileNameW(&mut file) == 0 {
+                return None;
+            }
+            Some(std::ffi::OsString::from_wide(&buf[..buf.iter().position(|&v| v == 0)?]).into())
+        }
+    }
+}

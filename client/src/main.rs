@@ -1,0 +1,66 @@
+#![windows_subsystem = "windows"]
+
+mod driver;
+mod gateway;
+mod profiles;
+mod store;
+mod ui;
+
+use std::ptr::{null, null_mut};
+use windows_sys::{
+    core::w,
+    Win32::{Foundation::*, System::Threading::CreateMutexW, UI::WindowsAndMessaging::*},
+};
+
+fn wide(text: &str) -> Vec<u16> {
+    text.encode_utf16().chain([0]).collect()
+}
+
+fn main() -> std::process::ExitCode {
+    let mode = std::env::args_os().nth(1).unwrap_or_default();
+    let check = mode == "--check-startup";
+    let code = match mode.to_str().unwrap_or("") {
+        "--check-package" => gateway::package_code(),
+        "--check-driver" => {
+            if gateway::driver_installed() {
+                0
+            } else {
+                2
+            }
+        }
+        "--setup-driver" => driver::run(false),
+        "--verify-driver-download" => driver::run(true),
+        _ => unsafe {
+            let mutex = CreateMutexW(null(), 0, w!("Local\\ConsoleGateway.Single.10-6-0-2"));
+            let exists = GetLastError() == ERROR_ALREADY_EXISTS;
+            if mutex.is_null() || (exists && !check) {
+                if !check {
+                    MessageBoxW(
+                        null_mut(),
+                        w!("Не удалось открыть окно. Проверьте, запущен ли уже PSVPN."),
+                        w!("PSVPN"),
+                        MB_ICONINFORMATION,
+                    );
+                }
+                return if mutex.is_null() { 1.into() } else { 0.into() };
+            }
+            let result = ui::run(check);
+            CloseHandle(mutex);
+            match result {
+                Ok(()) => 0,
+                Err(message) => {
+                    if !check {
+                        MessageBoxW(
+                            null_mut(),
+                            wide(&message).as_ptr(),
+                            w!("PSVPN"),
+                            MB_ICONERROR,
+                        );
+                    }
+                    1
+                }
+            }
+        },
+    };
+    code.into()
+}
