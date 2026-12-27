@@ -628,13 +628,26 @@ fn json_allowlist_and_document_limits() {
         "remarks": "Авто выбор 1",
         "outbounds": [
             {"protocol":"vless","tag":"fi-node","settings":{"address":"fi02.node.example","port":8443,"id":ID},"streamSettings":{"network":"tcp","security":"tls"}},
-            {"protocol":"vless","tag":"proxy","settings":{"address":"nl01.node.example","port":8443,"id":ID},"streamSettings":{"network":"tcp","security":"tls"}}
+            {"protocol":"vless","tag":"proxy-2","settings":{"address":"nl01.node.example","port":8443,"id":ID},"streamSettings":{"network":"tcp","security":"tls"}}
         ]
     }).to_string();
-    let nodes = imported(&balancer);
+    let (nodes, _, report) = parse_list_with_report(&balancer).unwrap();
+    assert_eq!(report.skipped, 0);
     assert_eq!(nodes.len(), 2);
     assert_eq!(nodes[0].name, "Авто выбор 1 · fi-node");
     assert_eq!(nodes[1].name, "Авто выбор 1 · nl01");
+    let partial = json!([
+        {"protocol":"vless","settings":{"address":"ok.example","port":443,"id":ID},"streamSettings":{"network":"tcp","security":"tls"}},
+        {"protocol":"hysteria2","settings":{"version":2,"address":"bad.example","port":443},"streamSettings":{"network":"hysteria2","security":"tls","hysteriaSettings":{"version":2,"auth":"dummy"},"finalmask":{"quicParams":{"unknownHy":1}}}}
+    ]).to_string();
+    let (nodes, _, report) = parse_list_with_report(&partial).unwrap();
+    assert_eq!(nodes.len(), 1);
+    assert_eq!(report.skipped, 1);
+    assert!(report
+        .first_error
+        .as_deref()
+        .unwrap()
+        .contains("quicParams.unknownHy"));
     let hy_json = json!({
         "protocol":"hysteria2",
         "settings":{"version":2,"address":"hy.node.example","port":443},

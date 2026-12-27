@@ -75,7 +75,18 @@ fn looks_like_json(s: &str) -> bool {
             .is_some_and(|rest| rest.trim_start().starts_with(['{', '[', '"', ']']))
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ImportReport {
+    pub skipped: usize,
+    pub first_error: Option<String>,
+}
+
+#[cfg(test)]
 pub fn parse_list(text: &str) -> Result<(Vec<Profile>, bool), String> {
+    parse_list_with_report(text).map(|(nodes, json, _)| (nodes, json))
+}
+
+pub fn parse_list_with_report(text: &str) -> Result<(Vec<Profile>, bool, ImportReport), String> {
     if text.len() > MAX_LIST {
         return Err("Слишком большой список. Импортируйте подписку частями до 2 МБ.".into());
     }
@@ -86,7 +97,7 @@ pub fn parse_list(text: &str) -> Result<(Vec<Profile>, bool), String> {
         text = clean(&decoded);
     }
     if looks_like_json(text) {
-        return import::parse(text).map(|nodes| (nodes, true));
+        return import::parse_with_report(text).map(|(nodes, report)| (nodes, true, report));
     }
     if text.contains(['<', '\0']) {
         return Err("Вместо списка серверов получена страница или двоичный файл. Проверьте ссылку на подписку.".into());
@@ -110,7 +121,8 @@ pub fn parse_list(text: &str) -> Result<(Vec<Profile>, bool), String> {
             );
         }
     }
-    list.finish(BAD_LIST).map(|nodes| (nodes, false))
+    list.finish_with_report(BAD_LIST)
+        .map(|(nodes, report)| (nodes, false, report))
 }
 
 #[derive(Default)]
@@ -118,6 +130,7 @@ struct List {
     nodes: Vec<Profile>,
     seen: HashSet<Value>,
     attempts: usize,
+    skipped: usize,
     first_error: Option<String>,
 }
 
@@ -139,16 +152,25 @@ impl List {
     }
 
     fn record(&mut self, result: Result<(), String>) {
-        if self.first_error.is_none() {
-            self.first_error = result.err();
+        if let Err(err) = result {
+            self.skipped += 1;
+            if self.first_error.is_none() {
+                self.first_error = Some(err);
+            }
         }
     }
 
-    fn finish(self, fallback: &str) -> Result<Vec<Profile>, String> {
+    fn finish_with_report(self, fallback: &str) -> Result<(Vec<Profile>, ImportReport), String> {
         if self.nodes.is_empty() {
             Err(self.first_error.unwrap_or_else(|| fallback.into()))
         } else {
-            Ok(self.nodes)
+            Ok((
+                self.nodes,
+                ImportReport {
+                    skipped: self.skipped,
+                    first_error: self.first_error,
+                },
+            ))
         }
     }
 }

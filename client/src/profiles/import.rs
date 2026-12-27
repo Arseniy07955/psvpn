@@ -1,6 +1,6 @@
 //! Convert the supported subset of Xray and sing-box to links. Imported objects
 //! never become part of the runtime configuration.
-use super::{document, outbound, List, Profile, MAX_LINK};
+use super::{document, outbound, ImportReport, List, Profile, MAX_LINK};
 use percent_encoding::{utf8_percent_encode, AsciiSet, NON_ALPHANUMERIC};
 use serde_json::{Map, Value};
 use std::sync::LazyLock;
@@ -476,18 +476,23 @@ fn outbound_suffix(obj: Obj) -> String {
     if let Ok(tag) = obj.text("tag") {
         let tag = tag.trim();
         let lower = tag.to_ascii_lowercase();
-        let generic = matches!(
-            lower.as_str(),
-            "" | "proxy"
-                | "out"
-                | "outbound"
-                | "vless"
-                | "socks"
-                | "socks5"
-                | "hy2"
-                | "hysteria"
-                | "hysteria2"
-        );
+        let numbered_proxy = lower.strip_prefix("proxy").is_some_and(|rest| {
+            let rest = rest.strip_prefix(['-', '_']).unwrap_or(rest);
+            !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit())
+        });
+        let generic = numbered_proxy
+            || matches!(
+                lower.as_str(),
+                "" | "proxy"
+                    | "out"
+                    | "outbound"
+                    | "vless"
+                    | "socks"
+                    | "socks5"
+                    | "hy2"
+                    | "hysteria"
+                    | "hysteria2"
+            );
         if !generic && tag.encode_utf16().count() <= 32 && !tag.contains(char::is_control) {
             return tag.to_owned();
         }
@@ -528,7 +533,7 @@ fn outbound_suffix(obj: Obj) -> String {
     }
 }
 
-pub(super) fn parse(text: &str) -> Result<Vec<Profile>> {
+pub(super) fn parse_with_report(text: &str) -> Result<(Vec<Profile>, ImportReport)> {
     let root = document::read(text)?;
     let mut list = List::default();
     let items = root
@@ -559,5 +564,5 @@ pub(super) fn parse(text: &str) -> Result<Vec<Profile>> {
     if list.over_limit() {
         return Err(TOO_MANY.into());
     }
-    list.finish(NO_NODES)
+    list.finish_with_report(NO_NODES)
 }

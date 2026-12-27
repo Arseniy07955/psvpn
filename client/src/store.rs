@@ -168,14 +168,30 @@ fn feed_client(value: i32) -> u8 {
 }
 
 pub fn import(text: &str, client: u8) -> Result<Group, String> {
-    import_with(text, client, subscription::download)
+    import_with_report(text, client).map(|(group, _)| group)
 }
 
+pub fn import_with_report(
+    text: &str,
+    client: u8,
+) -> Result<(Group, profiles::ImportReport), String> {
+    import_with_inner(text, client, subscription::download)
+}
+
+#[cfg(test)]
 fn import_with(
     text: &str,
     client: u8,
     download: impl FnOnce(&Url, u8) -> Result<(Zeroizing<String>, Option<Usage>), String>,
 ) -> Result<Group, String> {
+    import_with_inner(text, client, download).map(|(group, _)| group)
+}
+
+fn import_with_inner(
+    text: &str,
+    client: u8,
+    download: impl FnOnce(&Url, u8) -> Result<(Zeroizing<String>, Option<Usage>), String>,
+) -> Result<(Group, profiles::ImportReport), String> {
     let text = text.trim().trim_start_matches('\u{feff}').trim_start();
     let web = text.split_once(':').is_some_and(|(scheme, _)| {
         scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("http")
@@ -196,14 +212,17 @@ fn import_with(
     } else {
         text
     };
-    let (nodes, from_json) = profiles::parse_list(list)?;
-    Ok(Group {
-        name: name.unwrap_or_else(|| nodes[0].name.clone()),
-        nodes,
-        url,
-        client,
-        from_json,
-        utc_ticks: utc_ticks(),
-        usage,
-    })
+    let (nodes, from_json, report) = profiles::parse_list_with_report(list)?;
+    Ok((
+        Group {
+            name: name.unwrap_or_else(|| nodes[0].name.clone()),
+            nodes,
+            url,
+            client,
+            from_json,
+            utc_ticks: utc_ticks(),
+            usage,
+        },
+        report,
+    ))
 }

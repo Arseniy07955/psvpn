@@ -322,12 +322,15 @@ fn obfs(mask: Obj, sing: bool) -> Result<String> {
         item.only_in("udp", &["type", "settings"])?;
         item
     };
+    if obfs.text("type")?.eq_ignore_ascii_case("none") {
+        return Ok(String::new());
+    }
     if obfs.text("type")? != "salamander" {
-        return Err(UNSUPPORTED.into());
+        return Err(unsupported("obfs", "type"));
     }
     let settings = if sing { obfs } else { obfs.child("settings")? };
     if !sing {
-        settings.only(&["password"])?;
+        settings.only_in("hysteriaObfs", &["password"])?;
     }
     Ok(String::from("&obfs=salamander") + &param("obfs-password", settings.text("password")?))
 }
@@ -340,6 +343,16 @@ fn number(obj: Obj, key: &str, name: &str) -> Result<String> {
 }
 
 fn rate(obj: Obj, key: &str, name: &str) -> Result<String> {
+    let Some(raw) = obj.0.get(key) else {
+        return Ok(String::new());
+    };
+    if let Some(n) = raw.as_i64() {
+        return if (0..=100_000).contains(&n) {
+            Ok(param(name, &n.to_string()))
+        } else {
+            Err(FIELDS.into())
+        };
+    }
     let value = obj.text(key)?.trim();
     if value.is_empty() {
         return Ok(String::new());
@@ -372,7 +385,10 @@ pub(super) fn sing_hysteria(obj: Obj) -> Result<String> {
 }
 
 pub(super) fn xray_hysteria(server: Obj, stream: Obj, v2: bool) -> Result<String> {
-    server.only(&["address", "port", "version", "auth", "password"])?;
+    server.only_in(
+        "hysteriaServer",
+        &["address", "port", "version", "auth", "password"],
+    )?;
     stream.only_in(
         "streamSettings",
         &[
@@ -387,8 +403,10 @@ pub(super) fn xray_hysteria(server: Obj, stream: Obj, v2: bool) -> Result<String
     check_benign_sockopt(stream)?;
     let hy = stream.child("hysteriaSettings")?;
     hy.only_in("hysteriaSettings", &["version", "auth"])?;
-    if stream.text("network")? != "hysteria"
-        || server.number("version", 2)? != 2
+    if !matches!(
+        stream.text("network")?.to_ascii_lowercase().as_str(),
+        "hysteria" | "hysteria2"
+    ) || server.number("version", 2)? != 2
         || hy.number("version", 2)? != 2
         || (!v2 && !server.0.contains_key("version") && !hy.0.contains_key("version"))
     {

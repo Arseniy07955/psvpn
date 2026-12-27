@@ -7,7 +7,12 @@ pub(super) enum Output {
     Probe(gateway::NatKind, Option<u32>, Option<String>),
     Note(String),
     Driver(i32),
-    Imported(store::Group, String, Option<usize>),
+    Imported(
+        store::Group,
+        String,
+        Option<usize>,
+        crate::profiles::ImportReport,
+    ),
     RefreshedAll(Vec<(usize, store::Group)>, usize, usize),
     Measured(Row, Option<Score>, Option<String>, usize, usize),
     Progress(usize, usize),
@@ -112,11 +117,11 @@ impl App {
         self.spawn(
             "Загружаем список серверов…",
             move |_, _| {
-                let imported = store::import(&source, client)?;
+                let (imported, report) = store::import_with_report(&source, client)?;
                 if imported.nodes.is_empty() {
                     return Err("Нет подходящих серверов.".into());
                 }
-                Ok(Output::Imported(imported, alias, group))
+                Ok(Output::Imported(imported, alias, group, report))
             },
         );
         Ok(())
@@ -476,7 +481,7 @@ impl App {
                     );
                 }
             }
-            Output::Imported(group, alias, refresh) => {
+            Output::Imported(group, alias, refresh, report) => {
                 let show = group.url.is_some() || group.nodes.len() > 1;
                 let count = group.nodes.len();
                 let mut next = self.data.clone();
@@ -487,7 +492,21 @@ impl App {
                 self.query.clear();
                 self.navigate(if show { Page::Library } else { Page::Home });
                 if show {
-                    self.hint(format!("Загружено серверов: {count}."), false);
+                    let msg = if report.skipped == 0 {
+                        format!("Загружено серверов: {count}.")
+                    } else if let Some(err) = report.first_error {
+                        format!(
+                            "Загружено серверов: {count}. Пропущено: {}. Причина: {}",
+                            report.skipped,
+                            safe_error(err)
+                        )
+                    } else {
+                        format!(
+                            "Загружено серверов: {count}. Пропущено: {}.",
+                            report.skipped
+                        )
+                    };
+                    self.hint(msg, false);
                 } else if self.driver && !self.lans.is_empty() && !self.read_only {
                     self.hint(
                         "Подключение добавлено. При запуске шлюз проверит UDP через выбранный сервер.",
