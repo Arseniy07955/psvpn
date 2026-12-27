@@ -3,8 +3,8 @@ use super::*;
 
 pub(super) const PILOT: u32 = rgb(0x14294a);
 pub(super) const FIELD: u32 = rgb(0x1c3559);
-const MINT: u32 = rgb(0x6de6c3);
-const DIM: u32 = rgb(0x91a9c9);
+pub(super) const MINT: u32 = rgb(0x6de6c3);
+pub(super) const DIM: u32 = rgb(0x91a9c9);
 const TRACK: u32 = rgb(0x537096);
 
 #[derive(Clone, Copy, PartialEq)]
@@ -50,19 +50,19 @@ impl HomeLayout {
 impl Window {
     // Remember each size separately so opening the full library from the mini
     // view never squeezes its controls, and Back restores the same mini view.
-    pub(super) unsafe fn switch_mode(&mut self, mode: Mode) {
+    pub(super) unsafe fn switch_mode(&mut self, mode: Mode, defer_pos: bool) -> Option<RECT> {
         let old = MODE.get();
         if old == mode {
-            return;
+            return None;
         }
         if IsIconic(self.hwnd) != 0 {
             MODE.set(mode);
-            return;
+            return None;
         }
         if IsZoomed(self.hwnd) != 0 {
             if mode != Mode::Compact {
                 MODE.set(mode);
-                return;
+                return None;
             }
             ShowWindow(self.hwnd, SW_RESTORE);
         }
@@ -72,10 +72,12 @@ impl Window {
         AdjustWindowRectExForDpi(&mut frame, STYLE, 0, 0, DPI.get() as _);
         let dx = frame.right - frame.left;
         let dy = frame.bottom - frame.top;
-        self.sizes[old as usize] = (
-            units(rect.right - rect.left - dx),
-            units(rect.bottom - rect.top - dy),
-        );
+        let sb = if GetWindowLongW(self.hwnd, GWL_STYLE) as u32 & WS_VSCROLL != 0 {
+            units(GetSystemMetricsForDpi(SM_CXVSCROLL, DPI.get() as _))
+        } else {
+            0
+        };
+        self.sizes[old as usize] = (self.width + sb, self.height);
         MODE.set(mode);
         let mut monitor = MONITORINFO {
             cbSize: size_of::<MONITORINFO>() as _,
@@ -86,22 +88,36 @@ impl Window {
             &mut monitor,
         ) == 0
         {
-            return;
+            return None;
         }
         let area = monitor.rcWork;
         let (w, h) = self.sizes[mode as usize];
         let width = (px(w) + dx).min(area.right - area.left);
         let height = (px(h) + dy).min(area.bottom - area.top);
+        let left = rect.left.clamp(area.left, area.right - width);
+        let top = rect.top.clamp(area.top, area.bottom - height);
+        let target = RECT {
+            left,
+            top,
+            right: left + width,
+            bottom: top + height,
+        };
+        if defer_pos {
+            self.width = units(width - dx);
+            self.height = units(height - dy);
+            return Some(target);
+        }
         SetWindowPos(
             self.hwnd,
             null_mut(),
-            rect.left.clamp(area.left, area.right - width),
-            rect.top.clamp(area.top, area.bottom - height),
+            left,
+            top,
             width,
             height,
             SWP_NOZORDER | SWP_NOACTIVATE,
         );
         self.size();
+        None
     }
 
     fn hint_height(&self, text: &str, span: i32) -> i32 {
@@ -135,7 +151,7 @@ impl Window {
         // change the single-column breakpoint or wrap an extra line of text.
         let mut width = self.width;
         unsafe {
-            if GetWindowLongW(self.hwnd, GWL_STYLE) as u32 & WS_VSCROLL != 0 {
+            if !is_building() && GetWindowLongW(self.hwnd, GWL_STYLE) as u32 & WS_VSCROLL != 0 {
                 width += units(GetSystemMetricsForDpi(SM_CXVSCROLL, DPI.get() as _));
             }
         }
@@ -164,11 +180,13 @@ impl Window {
             };
             let controls = bottom.min(min_bottom + 48) - 226;
             self.extent = bottom + reserve;
-            self.scroll(0);
-            self.size();
-            if self.width < width {
-                width = self.width;
-                continue;
+            if !is_building() {
+                self.scroll(0);
+                self.size();
+                if self.width < width {
+                    width = self.width;
+                    continue;
+                }
             }
             let layout = HomeLayout {
                 pad,
@@ -247,12 +265,12 @@ pub(super) fn home_background(id: i32) -> u32 {
     }
 }
 
-unsafe fn fill(dc: HDC, r: RECT, bg: u32) {
+pub(super) unsafe fn fill(dc: HDC, r: RECT, bg: u32) {
     SetDCBrushColor(dc, bg);
     FillRect(dc, &r, GetStockObject(DC_BRUSH));
 }
 
-unsafe fn text(dc: HDC, value: &str, mut r: RECT, face: Font, color: u32, align: u32) {
+pub(super) unsafe fn text(dc: HDC, value: &str, mut r: RECT, face: Font, color: u32, align: u32) {
     let old = SelectObject(dc, FONTS.get()[face as usize]);
     SetTextColor(dc, color);
     DrawTextW(

@@ -1,5 +1,7 @@
 //! Native controls keep keyboard navigation, clipboard handling and accessibility in Windows.
 mod home;
+mod tool;
+mod transition;
 use super::*;
 pub(super) use home::Mode;
 use home::*;
@@ -13,6 +15,10 @@ use std::{
         OnceLock,
     },
 };
+pub(super) use tool::CardSpec;
+use tool::*;
+pub(super) use transition::Transition;
+use transition::*;
 use windows_sys::Win32::{
     Graphics::{Dwm::*, Gdi::*},
     System::{
@@ -80,8 +86,6 @@ const BUTTON: u32 = rgb(0x203859);
 const BORDER: u32 = rgb(0x344c6b);
 const STOP: u32 = rgb(0x99364d);
 const ERROR: u32 = rgb(0xffc499);
-pub const WIDTH: i32 = 610;
-pub const HEIGHT: i32 = 748;
 pub const LEFT: i32 = 26;
 const STYLE: u32 = WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN | WS_VSCROLL;
 const COPY_TIMER: usize = 2;
@@ -92,6 +96,7 @@ pub enum Event {
     Scroll(i32),
     Command(i32, u32),
     Dpi(i32, RECT),
+    TransitionDone,
     Tick,
     Quit,
 }
@@ -144,15 +149,22 @@ unsafe fn rounded(dc: HDC, r: RECT, bg: u32, border: u32, radius: i32) {
     SelectObject(dc, pen);
     SelectObject(dc, brush);
 }
-unsafe fn paint(hwnd: HWND, dc: HDC) {
-    let mut r = RECT::default();
-    GetClientRect(hwnd, &mut r);
-    SetDCBrushColor(dc, BG);
-    FillRect(dc, &r, GetStockObject(DC_BRUSH));
+pub(super) unsafe fn paint_rect(_hwnd: HWND, dc: HDC, width_px: i32, height_px: i32) {
+    let r = RECT {
+        left: 0,
+        top: 0,
+        right: width_px,
+        bottom: height_px,
+    };
+    fill(dc, r, BG);
     let offset = px(OFFSET.get());
     let (x, y, size) = if let Some(layout) = HOME.get() {
-        paint_home(dc, layout, offset, r.bottom);
+        paint_home(dc, layout, offset, height_px);
         (layout.pad, 17, 34)
+    } else if is_tool_active() {
+        paint_tool(dc, width_px, height_px, offset);
+        let pad = if units(width_px) >= TOOL_WIDE { 20 } else { 18 };
+        (pad, 17, 34)
     } else {
         (LEFT, 23, 48)
     };
@@ -176,7 +188,32 @@ unsafe fn paint(hwnd: HWND, dc: HDC) {
         DI_NORMAL,
     );
 }
+unsafe fn paint(hwnd: HWND, dc: HDC) {
+    let mut r = RECT::default();
+    GetClientRect(hwnd, &mut r);
+    let w = r.right.max(1);
+    let h = r.bottom.max(1);
+    let mem = CreateCompatibleDC(dc);
+    if !mem.is_null() {
+        let bm = CreateCompatibleBitmap(dc, w, h);
+        if !bm.is_null() {
+            let old = SelectObject(mem, bm);
+            paint_rect(hwnd, mem, w, h);
+            BitBlt(dc, 0, 0, w, h, mem, 0, 0, SRCCOPY);
+            SelectObject(mem, old);
+            DeleteObject(bm);
+            DeleteDC(mem);
+            return;
+        }
+        DeleteDC(mem);
+    }
+    paint_rect(hwnd, dc, w, h);
+}
 unsafe fn list_item(item: &DRAWITEMSTRUCT) {
+    if item.CtlType == ODT_LISTBOX && is_tool_active() {
+        tool_list_item(item);
+        return;
+    }
     let combo = item.CtlType == ODT_COMBOBOX;
     let (length, read) = if combo {
         (CB_GETLBTEXTLEN, CB_GETLBTEXT)
@@ -186,9 +223,16 @@ unsafe fn list_item(item: &DRAWITEMSTRUCT) {
     let dc = item.hDC;
     let mut rect = item.rcItem;
     let selected = item.itemState & ODS_SELECTED != 0;
-    let color = if selected { rgb(0x264e8c) } else { PANEL };
-    SetDCBrushColor(dc, color);
-    FillRect(dc, &rect, GetStockObject(DC_BRUSH));
+    fill(dc, rect, PANEL);
+    if selected {
+        let inner = RECT {
+            left: rect.left + px(2),
+            top: rect.top + px(1),
+            right: rect.right - px(2),
+            bottom: rect.bottom - px(1),
+        };
+        rounded(dc, inner, SEL_BG, SEL_BG, 6);
+    }
     if item.itemID == u32::MAX {
         return;
     }
@@ -203,8 +247,8 @@ unsafe fn list_item(item: &DRAWITEMSTRUCT) {
         item.itemID as usize,
         text.as_mut_ptr() as _,
     );
-    rect.left += px(6);
-    rect.right -= px(4);
+    rect.left += px(10);
+    rect.right -= px(6);
     SetTextColor(
         dc,
         if item.itemState & ODS_DISABLED != 0 {
@@ -223,13 +267,14 @@ unsafe fn list_item(item: &DRAWITEMSTRUCT) {
         DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS,
     );
     SelectObject(dc, old);
-    if item.itemState & ODS_FOCUS != 0 {
-        DrawFocusRect(dc, &item.rcItem);
-    }
 }
 unsafe fn button(item: &DRAWITEMSTRUCT) {
     if HOME.get().is_some() {
         home_button(item);
+        return;
+    }
+    if is_tool_active() {
+        tool_button(item);
         return;
     }
     let dc = item.hDC;
@@ -287,30 +332,36 @@ unsafe fn paint_combo(hwnd: HWND, dc: HDC) {
     let mut r = RECT::default();
     GetClientRect(hwnd, &mut r);
     let home = HOME.get().is_some();
-    SetDCBrushColor(dc, if home { PILOT } else { BG });
-    FillRect(dc, &r, GetStockObject(DC_BRUSH));
+    let outer = if home { PILOT } else { combo_parent_bg(hwnd) };
+    fill(dc, r, outer);
     let id = GetDlgCtrlID(hwnd);
     let disabled = IsWindowEnabled(hwnd) == 0;
     let focused = GetFocus() == hwnd;
     let dropped = SendMessageW(hwnd, CB_GETDROPPEDSTATE, 0, 0) != 0;
     let hover = !disabled && HOVER.get() == id;
-    let fill = if disabled {
-        PANEL
+    let fill_col = if disabled {
+        if outer == PILOT {
+            rgb(0x162944)
+        } else {
+            rgb(0x111a2b)
+        }
     } else if hover || dropped {
-        rgb(0x2b4b76)
-    } else if home {
+        BUTTON
+    } else if outer == PILOT {
         FIELD
     } else {
         PANEL
     };
     let border = if focused {
-        WHITE
+        ACCENT
     } else if dropped {
         ACCENT
+    } else if disabled {
+        DIVIDER
     } else {
         BORDER
     };
-    rounded(dc, r, fill, border, 9);
+    rounded(dc, r, fill_col, border, 8);
     let cur = SendMessageW(hwnd, CB_GETCURSEL, 0, 0);
     if cur >= 0 {
         let len = SendMessageW(hwnd, CB_GETLBTEXTLEN, cur as usize, 0);
@@ -416,7 +467,12 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
         WM_PRINTCLIENT => paint(hwnd, wp as _),
         WM_MEASUREITEM if lp != 0 => {
             let item = &mut *(lp as *mut MEASUREITEMSTRUCT);
-            item.itemHeight = px(29) as _;
+            let h = if is_tool_active() && item.CtlType == ODT_LISTBOX {
+                34
+            } else {
+                29
+            };
+            item.itemHeight = px(h) as _;
             return 1;
         }
         WM_DRAWITEM if lp != 0 => {
@@ -429,22 +485,37 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             return 1;
         }
         WM_CTLCOLORSTATIC => {
-            let id = GetDlgCtrlID(lp as HWND);
+            let child = lp as HWND;
+            let id = GetDlgCtrlID(child);
             let bg = if HOME.get().is_some() {
                 home_background(id)
+            } else if is_tool_active() {
+                tool_static_bg(hwnd, child, id)
             } else {
                 BG
             };
             let fg = match id {
-                TITLE | 200 | 210 | STATUS | COUNTS | DNS_COUNTS => WHITE,
+                TITLE | 200 | 210 | STATUS | COUNTS | DNS_COUNTS | DETAIL | 120..=129 => WHITE,
                 HINT if ALERT.get() => ERROR,
-                HINT if HOME.get().is_none() => ACCENT,
+                104..=105 | 108..=115 => DIM,
                 _ => MUTED,
             };
             return color(wp as _, fg, bg);
         }
-        WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX => return color(wp as _, WHITE, PANEL),
+        WM_CTLCOLOREDIT => {
+            let id = GetDlgCtrlID(lp as HWND);
+            let bg = if is_tool_active() {
+                edit_background(id)
+            } else {
+                PANEL
+            };
+            return color(wp as _, WHITE, bg);
+        }
+        WM_CTLCOLORLISTBOX => return color(wp as _, WHITE, PANEL),
         WM_SETCURSOR => {
+            if is_animating() {
+                return DefWindowProcW(hwnd, msg, wp, lp);
+            }
             let child = wp as HWND;
             let id = if child != hwnd && GetParent(child) == hwnd {
                 GetDlgCtrlID(child)
@@ -466,10 +537,16 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             }
             return DefWindowProcW(hwnd, msg, wp, lp);
         }
+        WM_ENTERSIZEMOVE => {
+            if is_animating() {
+                let _ = tick_transition(hwnd);
+            }
+            return DefWindowProcW(hwnd, msg, wp, lp);
+        }
         WM_GETMINMAXINFO => {
             let m = &mut *(lp as *mut MINMAXINFO);
             m.ptMinTrackSize = POINT {
-                x: px(if MODE.get() == Mode::Compact {
+                x: px(if is_animating() || MODE.get() == Mode::Compact {
                     366
                 } else {
                     492
@@ -483,7 +560,11 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             enqueue(Event::Dpi(dpi, rect));
             return 0;
         }
-        WM_SIZE if wp != SIZE_MINIMIZED as usize => enqueue(Event::Size),
+        WM_SIZE if wp != SIZE_MINIMIZED as usize => {
+            if !is_animating() && !is_building() {
+                enqueue(Event::Size);
+            }
+        }
         WM_MOUSEWHEEL => enqueue(Event::Scroll(-((wp >> 16) as i16 as i32) * 54 / 120)),
         WM_VSCROLL if lp == 0 => {
             let mut si = SCROLLINFO {
@@ -504,7 +585,26 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 enqueue(Event::Scroll(step));
             }
         }
-        WM_COMMAND if lp != 0 => enqueue(Event::Command((wp & 0xffff) as i32, (wp >> 16) as u32)),
+        WM_COMMAND if lp != 0 => {
+            let id = (wp & 0xffff) as i32;
+            let code = (wp >> 16) as u32;
+            if is_tool_active() {
+                match (id, code) {
+                    (SEARCH | SOURCE | ALIAS, EN_SETFOCUS) | (LIST, LBN_SETFOCUS) => {
+                        set_focused_control(hwnd, id)
+                    }
+                    (SEARCH | SOURCE | ALIAS, EN_KILLFOCUS) | (LIST, LBN_KILLFOCUS) => {
+                        set_focused_control(hwnd, 0)
+                    }
+                    _ => {}
+                }
+            }
+            enqueue(Event::Command(id, code));
+        }
+        WM_TIMER if wp == TRANSITION_TIMER => {
+            tick_transition(hwnd);
+            return 0;
+        }
         WM_TIMER if wp == COPY_TIMER => {
             KillTimer(hwnd, COPY_TIMER);
             let hint = GetDlgItem(hwnd, CONSOLE_HINT);
@@ -535,7 +635,6 @@ pub enum Font {
     Bold,
     Heading,
     Ip,
-    Title,
     Small,
     Brand,
     Meter,
@@ -555,6 +654,8 @@ pub struct Window {
 impl Drop for Window {
     fn drop(&mut self) {
         unsafe {
+            KillTimer(self.hwnd, TRANSITION_TIMER);
+            destroy_transition();
             DestroyWindow(self.hwnd);
             FONTS.set([null_mut(); FONT_COUNT]);
             for font in self.fonts {
@@ -573,7 +674,6 @@ unsafe fn make_fonts() -> [HFONT; FONT_COUNT] {
         (15, 600, ui),
         (18, 600, ui),
         (22, 600, mono),
-        (24, 600, ui),
         (14, 400, ui),
         (20, 700, ui),
         (15, 400, mono),
@@ -605,7 +705,7 @@ impl Window {
         unsafe {
             let mode = if compact { Mode::Compact } else { Mode::Full };
             MODE.set(mode);
-            let sizes = [(804, 620), (396, 668), (WIDTH, HEIGHT)];
+            let sizes = [(804, 620), (396, 668), (804, 620)];
             let (initial_width, initial_height) = sizes[mode as usize];
             DPI.set(GetDpiForSystem().max(96) as i32);
             let instance = GetModuleHandleW(null());
@@ -694,6 +794,7 @@ impl Window {
         }
     }
     pub fn set_dpi(&mut self, dpi: i32, rect: RECT) {
+        self.finish_transition(false);
         if dpi <= 0 || dpi == DPI.get() {
             return;
         }
@@ -763,20 +864,22 @@ impl Window {
     pub fn send(&self, id: i32, msg: u32, a: usize, b: isize) -> isize {
         unsafe { SendMessageW(self.get(id), msg, a, b) }
     }
-    pub(super) fn clear(&mut self, mode: Mode) {
+    pub(super) fn clear(&mut self, mode: Mode, defer_pos: bool) -> Option<RECT> {
         unsafe {
             for (h, _) in self.children.drain(..) {
                 DestroyWindow(h);
             }
             HOME.set(None);
+            clear_tool();
             HOVER.set(0);
             OFFSET.set(0);
-            self.switch_mode(mode);
-            if mode == Mode::Tool {
-                self.extent = HEIGHT;
+            let target = self.switch_mode(mode, defer_pos);
+            if mode == Mode::Tool && !defer_pos {
+                self.extent = self.height;
                 self.scroll(0);
                 self.size();
             }
+            target
         }
     }
     pub fn scroll(&self, delta: i32) {
@@ -832,6 +935,9 @@ impl Window {
         }
     }
     pub fn hover(&self) {
+        if is_animating() {
+            return;
+        }
         unsafe {
             let mut p = POINT::default();
             GetCursorPos(&mut p);
@@ -877,7 +983,8 @@ impl Window {
                 null(),
             );
             self.children.push((child, rect));
-            SendMessageW(child, WM_SETFONT, self.fonts[font as usize] as _, 1);
+            let redraw = if is_building() { 0 } else { 1 };
+            SendMessageW(child, WM_SETFONT, self.fonts[font as usize] as _, redraw);
         }
     }
     pub fn valid(&self) -> bool {
@@ -886,46 +993,15 @@ impl Window {
     #[cfg(test)]
     pub fn preview(&self, path: &std::path::Path) {
         unsafe {
-            let width = px(self.width);
-            let height = px(self.height);
-            let dc = CreateCompatibleDC(null_mut());
-            let info = BITMAPINFO {
-                bmiHeader: BITMAPINFOHEADER {
-                    biSize: size_of::<BITMAPINFOHEADER>() as _,
-                    biWidth: width,
-                    biHeight: -height,
-                    biPlanes: 1,
-                    biBitCount: 32,
-                    ..Default::default()
-                },
-                ..Default::default()
+            let Some(snap) = capture_window(self.hwnd, &self.children, self.width, self.height, 0)
+            else {
+                panic!("failed to capture preview");
             };
-            let mut pixels = null_mut();
-            let bm = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &mut pixels, null_mut(), 0);
-            assert!(!bm.is_null());
-            let old = SelectObject(dc, bm);
-            paint(self.hwnd, dc);
-            for &(child, [x, y, _, _]) in &self.children {
-                let save = SaveDC(dc);
-                SetViewportOrgEx(dc, px(x), px(y), null_mut());
-                SendMessageW(
-                    child,
-                    WM_PRINT,
-                    dc as _,
-                    (PRF_CLIENT | PRF_NONCLIENT | PRF_ERASEBKGND | PRF_CHILDREN) as _,
-                );
-                RestoreDC(dc, save);
-            }
-            GdiFlush();
-            let raw = std::slice::from_raw_parts(pixels as *const u8, (width * height * 4) as _);
-            let mut data = format!("P6\n{width} {height}\n255\n").into_bytes();
-            for p in raw.as_chunks::<4>().0 {
-                data.extend([p[2], p[1], p[0]]);
+            let mut data = format!("P6\n{} {}\n255\n", snap.width, snap.height).into_bytes();
+            for p in snap.pixels {
+                data.extend([(p >> 16) as u8, (p >> 8) as u8, p as u8]);
             }
             std::fs::write(path, data).unwrap();
-            SelectObject(dc, old);
-            DeleteObject(bm);
-            DeleteDC(dc);
         }
     }
     pub fn label(&mut self, id: i32, text: &str, r: [i32; 4], font: Font) {
@@ -956,19 +1032,12 @@ impl Window {
         } else {
             ES_AUTOHSCROLL as u32
         };
-        self.child(
-            id,
-            w!("EDIT"),
-            "",
-            style | WS_BORDER | WS_TABSTOP,
-            r,
-            Font::Body,
-        );
+        self.child(id, w!("EDIT"), "", style | WS_TABSTOP, r, Font::Body);
         unsafe {
             apply_theme(self.get(id), w!("DarkMode_Explorer"));
         }
         self.send(id, EM_LIMITTEXT, max, 0);
-        self.send(id, EM_SETMARGINS, 3, (px(8) * 65537) as _);
+        self.send(id, EM_SETMARGINS, 3, (px(4) * 65537) as _);
     }
     pub fn combo(
         &mut self,
@@ -1005,12 +1074,7 @@ impl Window {
         for name in names {
             self.send(id, CB_ADDSTRING, 0, wide(&name).as_ptr() as _);
         }
-        self.send(
-            id,
-            CB_SETITEMHEIGHT,
-            usize::MAX,
-            px(if HOME.get().is_some() { 35 } else { 29 }) as _,
-        );
+        self.send(id, CB_SETITEMHEIGHT, usize::MAX, px(35) as _);
         self.send(id, CB_SETCURSEL, index, 0);
     }
     pub fn list(&mut self, r: [i32; 4]) {
@@ -1019,7 +1083,6 @@ impl Window {
             w!("LISTBOX"),
             "",
             WS_TABSTOP
-                | WS_BORDER
                 | WS_VSCROLL
                 | (LBS_NOINTEGRALHEIGHT | LBS_NOTIFY | LBS_HASSTRINGS | LBS_OWNERDRAWFIXED) as u32,
             r,
@@ -1028,7 +1091,7 @@ impl Window {
         unsafe {
             apply_theme(self.get(LIST), w!("DarkMode_Explorer"));
         }
-        self.send(LIST, LB_SETITEMHEIGHT, 0, px(28) as _);
+        self.send(LIST, LB_SETITEMHEIGHT, 0, px(34) as _);
     }
     pub fn confirm(&self, text: &str) -> bool {
         unsafe {
@@ -1092,13 +1155,58 @@ impl Window {
         ) -> LRESULT {
             let state = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut DialogState;
             match msg {
-                WM_CTLCOLORSTATIC => return color(wp as _, WHITE, BG),
-                WM_CTLCOLOREDIT => return color(wp as _, WHITE, PANEL),
-                WM_ERASEBKGND => {
+                WM_CTLCOLORSTATIC => return color(wp as _, MUTED, BG),
+                WM_CTLCOLOREDIT => return color(wp as _, WHITE, FIELD),
+                WM_ERASEBKGND => return 1,
+                WM_PAINT => {
+                    let mut ps = PAINTSTRUCT::default();
+                    let dc = BeginPaint(hwnd, &mut ps);
                     let mut r = RECT::default();
                     GetClientRect(hwnd, &mut r);
-                    SetDCBrushColor(wp as _, BG);
-                    FillRect(wp as _, &r, GetStockObject(DC_BRUSH));
+                    fill(dc, r, BG);
+                    rounded(
+                        dc,
+                        RECT {
+                            left: px(18),
+                            top: px(42),
+                            right: px(362),
+                            bottom: px(80),
+                        },
+                        FIELD,
+                        BORDER,
+                        8,
+                    );
+                    EndPaint(hwnd, &ps);
+                    return 0;
+                }
+                WM_DRAWITEM if lp != 0 => {
+                    let item = &*(lp as *const DRAWITEMSTRUCT);
+                    let dc = item.hDC;
+                    let id = item.CtlID as i32;
+                    let pressed = item.itemState & ODS_SELECTED != 0;
+                    let focused = item.itemState & ODS_FOCUS != 0;
+                    let primary = id == OK_ID;
+                    let btn_fill = if pressed {
+                        rgb(0x15386d)
+                    } else if primary {
+                        PRIMARY
+                    } else {
+                        FIELD
+                    };
+                    let border = if focused {
+                        ACCENT
+                    } else if primary {
+                        btn_fill
+                    } else {
+                        BORDER
+                    };
+                    let r = item.rcItem;
+                    fill(dc, r, BG);
+                    rounded(dc, r, btn_fill, border, 8);
+                    SetBkMode(dc, TRANSPARENT as _);
+                    let face = if primary { Font::Bold } else { Font::Small };
+                    let label = window_text(item.hwndItem);
+                    text(dc, &label, r, face, WHITE, DT_CENTER);
                     return 1;
                 }
                 WM_COMMAND => {
@@ -1188,11 +1296,11 @@ impl Window {
                 0,
                 w!("EDIT"),
                 wide(initial).as_ptr(),
-                WS_CHILD | WS_VISIBLE | WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL as u32,
-                px(18),
-                px(44),
-                px(344),
-                px(32),
+                WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL as u32,
+                px(26),
+                px(51),
+                px(328),
+                px(21),
                 dlg,
                 EDIT_ID as _,
                 instance,
@@ -1200,15 +1308,15 @@ impl Window {
             );
             SendMessageW(edit, WM_SETFONT, font as _, 0);
             SendMessageW(edit, EM_LIMITTEXT, 80, 0);
-            SendMessageW(edit, EM_SETMARGINS, 3, (px(8) * 65537) as _);
+            SendMessageW(edit, EM_SETMARGINS, 3, (px(2) * 65537) as _);
             apply_theme(edit, w!("DarkMode_Explorer"));
             let ok_btn = CreateWindowExW(
                 0,
                 w!("BUTTON"),
                 w!("Сохранить"),
-                WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON as u32,
+                WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW as u32,
                 px(150),
-                px(94),
+                px(98),
                 px(108),
                 px(36),
                 dlg,
@@ -1220,9 +1328,9 @@ impl Window {
                 0,
                 w!("BUTTON"),
                 w!("Отмена"),
-                WS_CHILD | WS_VISIBLE | WS_TABSTOP,
+                WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW as u32,
                 px(266),
-                px(94),
+                px(98),
                 px(96),
                 px(36),
                 dlg,
@@ -1232,7 +1340,6 @@ impl Window {
             );
             for btn in [ok_btn, cancel_btn] {
                 SendMessageW(btn, WM_SETFONT, font as _, 0);
-                apply_theme(btn, w!("DarkMode_Explorer"));
             }
             EnableWindow(self.hwnd, 0);
             ShowWindow(dlg, SW_SHOW);

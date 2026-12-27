@@ -131,6 +131,10 @@ impl App {
     }
 
     pub(super) fn render(&mut self, resize: bool) {
+        self.render_with(resize, Transition::None);
+    }
+
+    pub(super) fn render_with(&mut self, resize: bool, transition: Transition) {
         let focus = if resize {
             unsafe { GetDlgCtrlID(GetFocus()) }
         } else {
@@ -146,7 +150,9 @@ impl App {
             Page::Home => Mode::Full,
             _ => Mode::Tool,
         };
-        self.win.clear(mode);
+        let pending = self.win.begin_transition(transition);
+        let animating = pending.is_some();
+        let target_rect = self.win.clear(mode, animating);
         if self.page == Page::Home {
             self.home();
         } else {
@@ -169,17 +175,31 @@ impl App {
             }
         };
         self.win.focus(id);
-        if resize {
-            self.win.reveal();
+        if let Some(p) = pending {
+            self.win.start_transition(p, target_rect);
+        } else {
+            self.win.redraw_all();
+            if resize {
+                self.win.reveal();
+            }
         }
     }
 
     fn tool_page(&mut self, old: Option<(String, String, u8)>) {
         let sub_count = self.sub_count();
+        let sidebar = matches!(self.page, Page::Library | Page::Ping | Page::Add);
+        let extent = match self.page {
+            Page::Guide if self.win.width < 680 => 868,
+            Page::Library if self.win.width < 680 => 740,
+            Page::Ping if self.win.width < 680 => 730,
+            Page::Add if self.win.width < 680 => 728,
+            _ => 620,
+        };
         let w = &mut self.win;
-        let span = w.width - 2 * LEFT;
-        let right = w.width - LEFT;
-        let half = (span - 10) / 2;
+        w.set_sidebar(sidebar);
+        let layout = w.tool_layout(extent);
+        let pad = layout.pad;
+        let header_title_w = (layout.width - 2 * pad - 44 - 124).max(120);
         let ping_sub;
         let guide_sub;
         let (title, subtitle) = match self.page {
@@ -207,8 +227,8 @@ impl App {
                 ("Как подключить", guide_sub.as_str())
             }
         };
-        w.label(TITLE, title, [88, 21, span - 185, 31], Title);
-        w.label(100, subtitle, [88, 52, span - 180, 23], Body);
+        w.label(TITLE, title, [pad + 44, 12, header_title_w, 26], Brand);
+        w.label(100, subtitle, [pad + 44, 38, header_title_w, 20], Small);
         w.btn(
             BACK,
             if self.task.is_some() {
@@ -216,121 +236,482 @@ impl App {
             } else {
                 "Назад"
             },
-            [right - 106, 28, 106, 38],
+            [layout.width - pad - 112, 17, 112, 34],
         );
+
+        let main_span = layout.main_w - 2 * pad;
+        let main_right = pad + main_span;
+        let sx = layout.sidebar_x + pad;
+        let sw = layout.sidebar_w - 2 * pad;
+        let half = (main_span - 10) / 2;
+
         match self.page {
             Page::Home => unreachable!(),
-            Page::Library => {
-                let third = (span - 20) / 3;
+            Page::Library if layout.wide => {
+                let search_w = main_span - 160;
                 w.label(
                     101,
                     "Поиск по названию, адресу или протоколу",
-                    [LEFT, 88, span, 24],
-                    Body,
+                    [pad, 80, search_w, 20],
+                    Small,
                 );
-                w.edit(SEARCH, [LEFT, 117, span - 168, 32], 200);
+                w.card(CardSpec {
+                    rect: [pad, 104, search_w, 38],
+                    focus_id: SEARCH,
+                    on_pilot: false,
+                    radius: 8,
+                    search_icon: true,
+                    badge: None,
+                });
+                w.edit(SEARCH, [pad + 32, 113, search_w - 42, 21], 200);
                 w.set(SEARCH, &self.query);
-                w.btn(STAR, "☆", [right - 158, 113, 40, 40]);
-                w.btn(ADD, "Добавить", [right - 110, 113, 110, 40]);
-                w.list([LEFT, 165, span, 200]);
-                w.label(DETAIL, "", [LEFT, 372, span, 27], Bold);
-                w.btn(PROBE, "Проверить UDP", [LEFT, 408, half, 38]);
-                w.btn(PING, "Пинг Fortnite", [right - half, 408, half, 38]);
-                w.label(103, "User-Agent", [LEFT, 460, 84, 30], Body);
-                w.combo(UA, [LEFT + 84, 458, half - 84, 150], clients(), 0);
+                w.btn(STAR, "☆", [main_right - 152, 104, 38, 38]);
+                w.btn(ADD, "Добавить", [main_right - 106, 104, 106, 38]);
+                let list_h = (w.height - 154 - 52).max(260);
+                w.card(CardSpec {
+                    rect: [pad, 154, main_span, list_h],
+                    focus_id: LIST,
+                    on_pilot: false,
+                    radius: 10,
+                    search_icon: false,
+                    badge: None,
+                });
+                w.list([pad + 8, 162, main_span - 16, list_h - 16]);
+                let detail_y = 154 + list_h + 10;
+                w.card(CardSpec {
+                    rect: [pad, detail_y, main_span, 34],
+                    focus_id: 0,
+                    on_pilot: false,
+                    radius: 8,
+                    search_icon: false,
+                    badge: None,
+                });
+                w.label(
+                    DETAIL,
+                    "",
+                    [pad + 12, detail_y + 4, main_span - 24, 26],
+                    Bold,
+                );
+
+                // Action sidebar on PILOT matching Home's panel.
+                w.btn(SELECT, "Выбрать сервер", [sx, 86, sw, 42]);
+                w.label(108, "Проверка", [sx, 144, sw, 20], Small);
+                w.btn(PROBE, "Проверить UDP", [sx, 168, sw, 36]);
+                w.btn(PING, "Пинг Fortnite", [sx, 212, sw, 36]);
+                w.divider([sx, 262, sw, 1]);
+                w.label(103, "Подписка · User-Agent", [sx, 276, sw, 20], Small);
+                w.combo(UA, [sx, 300, sw, 150], clients(), 0);
                 if sub_count > 1 {
-                    let bw = (half - 8) / 2;
-                    w.btn(REFRESH, "Обновить", [right - half, 456, bw, 38]);
+                    let bw = (sw - 8) / 2;
+                    w.btn(REFRESH, "Обновить", [sx, 346, bw, 36]);
                     w.btn(
                         REFRESH_ALL,
                         &format!("Все ({sub_count})"),
-                        [right - bw, 456, bw, 38],
+                        [sx + sw - bw, 346, bw, 36],
                     );
                 } else {
-                    w.btn(REFRESH, "Обновить подписку", [right - half, 456, half, 38]);
+                    w.btn(REFRESH, "Обновить подписку", [sx, 346, sw, 36]);
                 }
-                w.btn(RENAME, "Имя группы", [LEFT, 506, third, 38]);
-                w.btn(REMOVE_NODE, "Удалить", [LEFT + third + 10, 506, third, 38]);
-                w.btn(REMOVE, "Вся группа", [right - third, 506, third, 38]);
-                w.btn(SELECT, "Выбрать сервер", [LEFT, 556, span, 42]);
-                w.label(HINT, &self.message, [LEFT, 610, span, 110], Body);
+                w.divider([sx, 396, sw, 1]);
+                w.label(109, "Управление группой", [sx, 410, sw, 20], Small);
+                w.btn(RENAME, "Имя группы", [sx, 434, sw, 34]);
+                let dw = (sw - 8) / 2;
+                w.btn(REMOVE_NODE, "Удалить", [sx, 476, dw, 34]);
+                w.btn(REMOVE, "Вся группа", [sx + sw - dw, 476, dw, 34]);
+                let hint_h = (w.height - 524 - 14).max(76);
+                w.label(HINT, &self.message, [sx, 524, sw, hint_h], Small);
             }
-            Page::Add => {
+            Page::Library => {
+                let third = (main_span - 20) / 3;
+                let search_w = main_span - 160;
+                w.label(
+                    101,
+                    "Поиск по названию, адресу или протоколу",
+                    [pad, 82, main_span, 20],
+                    Small,
+                );
+                w.card(CardSpec {
+                    rect: [pad, 106, search_w, 38],
+                    focus_id: SEARCH,
+                    on_pilot: false,
+                    radius: 8,
+                    search_icon: true,
+                    badge: None,
+                });
+                w.edit(SEARCH, [pad + 32, 115, search_w - 42, 21], 200);
+                w.set(SEARCH, &self.query);
+                w.btn(STAR, "☆", [main_right - 152, 106, 38, 38]);
+                w.btn(ADD, "Добавить", [main_right - 106, 106, 106, 38]);
+                w.card(CardSpec {
+                    rect: [pad, 158, main_span, 218],
+                    focus_id: LIST,
+                    on_pilot: false,
+                    radius: 10,
+                    search_icon: false,
+                    badge: None,
+                });
+                w.list([pad + 8, 166, main_span - 16, 202]);
+                w.card(CardSpec {
+                    rect: [pad, 388, main_span, 34],
+                    focus_id: 0,
+                    on_pilot: false,
+                    radius: 8,
+                    search_icon: false,
+                    badge: None,
+                });
+                w.label(DETAIL, "", [pad + 12, 392, main_span - 24, 26], Bold);
+                w.btn(PROBE, "Проверить UDP", [pad, 434, half, 36]);
+                w.btn(PING, "Пинг Fortnite", [main_right - half, 434, half, 36]);
+                w.label(103, "User-Agent", [pad, 486, 86, 28], Small);
+                w.combo(UA, [pad + 86, 482, half - 86, 150], clients(), 0);
+                if sub_count > 1 {
+                    let bw = (half - 8) / 2;
+                    w.btn(REFRESH, "Обновить", [main_right - half, 482, bw, 36]);
+                    w.btn(
+                        REFRESH_ALL,
+                        &format!("Все ({sub_count})"),
+                        [main_right - bw, 482, bw, 36],
+                    );
+                } else {
+                    w.btn(
+                        REFRESH,
+                        "Обновить подписку",
+                        [main_right - half, 482, half, 36],
+                    );
+                }
+                w.btn(RENAME, "Имя группы", [pad, 528, third, 36]);
+                w.btn(REMOVE_NODE, "Удалить", [pad + third + 10, 528, third, 36]);
+                w.btn(REMOVE, "Вся группа", [main_right - third, 528, third, 36]);
+                w.btn(SELECT, "Выбрать сервер", [pad, 576, main_span, 42]);
+                w.label(HINT, &self.message, [pad, 630, main_span, 96], Small);
+            }
+            Page::Add if layout.wide => {
                 w.label(
                     101,
                     "Подписка HTTPS, VLESS, Hysteria 2, SOCKS5 или JSON",
-                    [LEFT, 90, span, 25],
-                    Body,
+                    [pad, 80, main_span, 20],
+                    Small,
                 );
-                w.edit(SOURCE, [LEFT, 121, span, 151], 2 * 1024 * 1024);
-                w.btn(PASTE, "Вставить", [LEFT, 283, half, 39]);
-                w.btn(FILE, "Открыть JSON", [right - half, 283, half, 39]);
-                w.label(
-                    102,
-                    "Название (необязательно)",
-                    [LEFT, 338, span - 150, 24],
-                    Body,
+                let src_h = (w.height - 104 - 72).max(260);
+                w.card(CardSpec {
+                    rect: [pad, 104, main_span, src_h],
+                    focus_id: SOURCE,
+                    on_pilot: false,
+                    radius: 10,
+                    search_icon: false,
+                    badge: None,
+                });
+                w.edit(
+                    SOURCE,
+                    [pad + 10, 114, main_span - 20, src_h - 20],
+                    2 * 1024 * 1024,
                 );
-                w.edit(ALIAS, [LEFT, 367, span - 150, 32], 80);
-                w.label(103, "User-Agent", [right - 136, 338, 136, 24], Body);
-                w.combo(UA, [right - 136, 366, 136, 148], clients(), 1);
+                let btn_y = 104 + src_h + 14;
+                w.btn(PASTE, "Вставить", [pad, btn_y, half, 40]);
+                w.btn(FILE, "Открыть JSON", [main_right - half, btn_y, half, 40]);
+
+                // Options & notice sidebar on PILOT.
+                w.btn(SAVE, "Добавить подключение", [sx, 86, sw, 42]);
+                w.divider([sx, 144, sw, 1]);
+                w.label(102, "Название (необязательно)", [sx, 158, sw, 20], Small);
+                w.card(CardSpec {
+                    rect: [sx, 182, sw, 36],
+                    focus_id: ALIAS,
+                    on_pilot: true,
+                    radius: 8,
+                    search_icon: false,
+                    badge: None,
+                });
+                w.edit(ALIAS, [sx + 10, 190, sw - 20, 21], 80);
+                w.label(103, "User-Agent", [sx, 232, sw, 20], Small);
+                w.combo(UA, [sx, 256, sw, 148], clients(), 1);
                 if let Some((alias, source, client)) = old {
                     w.set(ALIAS, &alias);
                     w.set(SOURCE, &source);
                     w.send(UA, CB_SETCURSEL, client as _, 0);
                 }
-                w.label(104,"Для HTTPS-подписки провайдер получит HWID этого ПК для своего домена и сведения о Windows. Это может занять место в лимите устройств. Добавляйте только доверенные источники.",[LEFT,421,span,93],Body);
-                w.label(105,"Из JSON импортируются только поддерживаемые серверы. Ключи видны при вводе. Не публикуйте снимки этого окна.",[LEFT,510,span,65],Body);
-                w.btn(SAVE, "Добавить подключение", [LEFT, 581, span, 44]);
-                w.label(HINT, &self.message, [LEFT, 640, span, 83], Body);
+                w.divider([sx, 306, sw, 1]);
+                w.label(
+                    104,
+                    "Для HTTPS-подписки провайдер получит HWID этого ПК для своего домена и сведения о Windows. Это может занять место в лимите устройств.",
+                    [sx, 318, sw, 110],
+                    Small,
+                );
+                w.label(
+                    105,
+                    "Из JSON импортируются только поддерживаемые серверы. Не публикуйте снимки этого окна.",
+                    [sx, 434, sw, 78],
+                    Small,
+                );
+                let hint_h = (w.height - 520 - 14).max(76);
+                w.label(HINT, &self.message, [sx, 520, sw, hint_h], Small);
             }
-            Page::Ping => {
-                w.label(101, "Регион Epic", [LEFT, 88, span, 24], Body);
+            Page::Add => {
+                w.label(
+                    101,
+                    "Подписка HTTPS, VLESS, Hysteria 2, SOCKS5 или JSON",
+                    [pad, 82, main_span, 20],
+                    Small,
+                );
+                w.card(CardSpec {
+                    rect: [pad, 106, main_span, 166],
+                    focus_id: SOURCE,
+                    on_pilot: false,
+                    radius: 10,
+                    search_icon: false,
+                    badge: None,
+                });
+                w.edit(
+                    SOURCE,
+                    [pad + 10, 116, main_span - 20, 146],
+                    2 * 1024 * 1024,
+                );
+                w.btn(PASTE, "Вставить", [pad, 286, half, 38]);
+                w.btn(FILE, "Открыть JSON", [main_right - half, 286, half, 38]);
+                w.label(
+                    102,
+                    "Название (необязательно)",
+                    [pad, 338, main_span - 150, 20],
+                    Small,
+                );
+                w.card(CardSpec {
+                    rect: [pad, 362, main_span - 150, 36],
+                    focus_id: ALIAS,
+                    on_pilot: false,
+                    radius: 8,
+                    search_icon: false,
+                    badge: None,
+                });
+                w.edit(ALIAS, [pad + 10, 370, main_span - 170, 21], 80);
+                w.label(103, "User-Agent", [main_right - 138, 338, 138, 20], Small);
+                w.combo(UA, [main_right - 138, 362, 138, 148], clients(), 1);
+                if let Some((alias, source, client)) = old {
+                    w.set(ALIAS, &alias);
+                    w.set(SOURCE, &source);
+                    w.send(UA, CB_SETCURSEL, client as _, 0);
+                }
+                w.card(CardSpec {
+                    rect: [pad, 412, main_span, 140],
+                    focus_id: 0,
+                    on_pilot: false,
+                    radius: 10,
+                    search_icon: false,
+                    badge: None,
+                });
+                w.label(
+                    104,
+                    "Для HTTPS-подписки провайдер получит HWID этого ПК для своего домена и сведения о Windows. Это может занять место в лимите устройств. Добавляйте только доверенные источники.",
+                    [pad + 14, 424, main_span - 28, 76],
+                    Small,
+                );
+                w.label(
+                    105,
+                    "Из JSON импортируются только поддерживаемые серверы. Ключи видны при вводе. Не публикуйте снимки этого окна.",
+                    [pad + 14, 502, main_span - 28, 42],
+                    Small,
+                );
+                w.btn(SAVE, "Добавить подключение", [pad, 566, main_span, 42]);
+                w.label(HINT, &self.message, [pad, 622, main_span, 92], Small);
+            }
+            Page::Ping if layout.wide => {
+                w.label(101, "Регион Epic", [pad, 80, main_span, 20], Small);
                 w.combo(
                     REGION,
-                    [LEFT, 116, span, 340],
+                    [pad, 104, main_span, 340],
                     gateway::REGIONS.iter().map(|v| v.0.to_owned()),
                     self.region,
                 );
                 w.label(
                     102,
                     "Пинг  /  Пик  /  Колебания  /  Потери     ·     Сервер",
-                    [LEFT, 162, span, 25],
-                    Body,
+                    [pad, 152, main_span, 20],
+                    Small,
                 );
-                w.list([LEFT, 192, span, 198]);
-                w.label(DETAIL, "", [LEFT, 398, span, 25], Bold);
-                w.btn(SINGLE, "Проверить один", [LEFT, 434, half, 40]);
-                w.btn(COMPARE, "Сравнить", [right - half, 434, half, 40]);
-                w.btn(TUNE, "Подобрать Zapret", [LEFT, 486, half, 40]);
-                w.btn(RESTORE, "Вернуть прежний", [right - half, 486, half, 40]);
-                w.btn(SELECT, "Выбрать сервер", [LEFT, 538, span, 42]);
-                w.label(HINT, &self.message, [LEFT, 593, span, 117], Body);
+                let list_h = (w.height - 176 - 52).max(240);
+                w.card(CardSpec {
+                    rect: [pad, 176, main_span, list_h],
+                    focus_id: LIST,
+                    on_pilot: false,
+                    radius: 10,
+                    search_icon: false,
+                    badge: None,
+                });
+                w.list([pad + 8, 184, main_span - 16, list_h - 16]);
+                let detail_y = 176 + list_h + 10;
+                w.card(CardSpec {
+                    rect: [pad, detail_y, main_span, 34],
+                    focus_id: 0,
+                    on_pilot: false,
+                    radius: 8,
+                    search_icon: false,
+                    badge: None,
+                });
+                w.label(
+                    DETAIL,
+                    "",
+                    [pad + 12, detail_y + 4, main_span - 24, 26],
+                    Bold,
+                );
+
+                // Controls sidebar on PILOT.
+                w.btn(SELECT, "Выбрать сервер", [sx, 86, sw, 42]);
+                w.label(108, "Замер UDP", [sx, 144, sw, 20], Small);
+                w.btn(SINGLE, "Проверить один", [sx, 168, sw, 36]);
+                w.btn(COMPARE, "Сравнить", [sx, 212, sw, 36]);
+                w.divider([sx, 262, sw, 1]);
+                w.label(109, "Zapret · Flowseal", [sx, 276, sw, 20], Small);
+                w.btn(TUNE, "Подобрать Zapret", [sx, 300, sw, 38]);
+                w.btn(RESTORE, "Вернуть прежний", [sx, 346, sw, 36]);
+                w.divider([sx, 396, sw, 1]);
+                let hint_h = (w.height - 410 - 16).max(120);
+                w.label(HINT, &self.message, [sx, 410, sw, hint_h], Small);
+            }
+            Page::Ping => {
+                w.label(101, "Регион Epic", [pad, 82, main_span, 20], Small);
+                w.combo(
+                    REGION,
+                    [pad, 106, main_span, 340],
+                    gateway::REGIONS.iter().map(|v| v.0.to_owned()),
+                    self.region,
+                );
+                w.label(
+                    102,
+                    "Пинг  /  Пик  /  Колебания  /  Потери     ·     Сервер",
+                    [pad, 152, main_span, 20],
+                    Small,
+                );
+                w.card(CardSpec {
+                    rect: [pad, 176, main_span, 216],
+                    focus_id: LIST,
+                    on_pilot: false,
+                    radius: 10,
+                    search_icon: false,
+                    badge: None,
+                });
+                w.list([pad + 8, 184, main_span - 16, 200]);
+                w.card(CardSpec {
+                    rect: [pad, 404, main_span, 34],
+                    focus_id: 0,
+                    on_pilot: false,
+                    radius: 8,
+                    search_icon: false,
+                    badge: None,
+                });
+                w.label(DETAIL, "", [pad + 12, 408, main_span - 24, 26], Bold);
+                w.btn(SINGLE, "Проверить один", [pad, 450, half, 38]);
+                w.btn(COMPARE, "Сравнить", [main_right - half, 450, half, 38]);
+                w.btn(TUNE, "Подобрать Zapret", [pad, 498, half, 38]);
+                w.btn(
+                    RESTORE,
+                    "Вернуть прежний",
+                    [main_right - half, 498, half, 38],
+                );
+                w.btn(SELECT, "Выбрать сервер", [pad, 548, main_span, 42]);
+                w.label(HINT, &self.message, [pad, 602, main_span, 114], Small);
             }
             Page::Guide => {
-                for (idx,(title,text)) in [
-                    ("1. Подключите ПК и консоль к роутеру","Используйте одну домашнюю сеть без изоляции устройств. Выберите на ПК физический адаптер Ethernet или Wi-Fi. Для шлюза установите Npcap."),
-                    ("2. Выберите подключение","Добавьте подписку или ключ, включите SOCKS5 с UDP в Throne либо выберите «Zapret · Авто» без VPN. Для подбора Flowseal нужны права администратора."),
-                    ("3. Запустите шлюз на ПК","На PS5 откройте «Настройки → Сеть → Настройки → Установить соединение». На Switch откройте «Интернет → Настройки интернета». Выберите свою сеть."),
-                    ("4. Введите адреса с главного экрана","Сохраните старые настройки. Вручную задайте IP, маску, шлюз, оба DNS и MTU. Выключите прокси. Проверьте соединение и рост счётчиков UDP во время игры."),
-                    ("После игры","Пока работает шлюз, оставьте ПК включённым. Для игры без ПК верните на консоли прежние настройки IP, DNS и MTU. При смене сервера адреса сохраняются."),
-                ].into_iter().enumerate(){
-                    let y=88+idx as i32*106;
-                    w.label(120+idx as i32,title,[LEFT,y,span,26],Heading);
-                    w.label(130+idx as i32,text,[LEFT,y+29,span,76],Body);
-                }
-                w.label(HINT, &self.message, [LEFT, 622, span, 32], Small);
+                let steps = [
+                    ("1", "Подключите ПК и консоль к роутеру", "Используйте одну домашнюю сеть без изоляции устройств. Выберите на ПК физический адаптер Ethernet или Wi-Fi. Для шлюза установите Npcap."),
+                    ("2", "Выберите подключение", "Добавьте подписку или ключ, включите SOCKS5 с UDP в Throne либо выберите «Zapret · Авто» без VPN. Для подбора Flowseal нужны права администратора."),
+                    ("3", "Запустите шлюз на ПК", "На PS5 откройте «Настройки → Сеть → Настройки → Установить соединение». На Switch откройте «Интернет → Настройки интернета». Выберите свою сеть."),
+                    ("4", "Введите адреса с главного экрана", "Сохраните старые настройки. Вручную задайте IP, маску, шлюз, оба DNS и MTU. Выключите прокси. Проверьте соединение и рост счётчиков UDP во время игры."),
+                    ("★", "После игры", "Пока работает шлюз, оставьте ПК включённым. Для игры без ПК верните на консоли прежние настройки IP, DNS и MTU. При смене сервера адреса сохраняются."),
+                ];
                 let update_text = self
                     .available_update
                     .as_ref()
                     .map(|u| format!("Обновить до {}", u.version))
                     .unwrap_or_else(|| "Проверить обновления".into());
-                w.btn(CHECK_UPDATE, &update_text, [LEFT, 662, half, 40]);
-                w.btn(
-                    COPY_DIAG,
-                    "Скопировать диагностику",
-                    [right - half, 662, half, 40],
-                );
+                if layout.wide {
+                    let gap = 14;
+                    let col_w = (main_span - gap) / 2;
+                    let row_h = 138;
+                    for (idx, (badge, head, body)) in steps.into_iter().enumerate() {
+                        let (cx, cy, cw, ch) = if idx < 4 {
+                            let col = (idx % 2) as i32;
+                            let row = (idx / 2) as i32;
+                            (
+                                pad + col * (col_w + gap),
+                                86 + row * (row_h + 12),
+                                col_w,
+                                row_h,
+                            )
+                        } else {
+                            (pad, 86 + 2 * (row_h + 12), main_span, 92)
+                        };
+                        w.card(CardSpec {
+                            rect: [cx, cy, cw, ch],
+                            focus_id: 0,
+                            on_pilot: false,
+                            radius: 10,
+                            search_icon: false,
+                            badge: Some(badge),
+                        });
+                        w.label(
+                            120 + idx as i32,
+                            head,
+                            [cx + 48, cy + 13, cw - 62, 26],
+                            Bold,
+                        );
+                        w.label(
+                            130 + idx as i32,
+                            body,
+                            [cx + 16, cy + 46, cw - 32, ch - 54],
+                            Small,
+                        );
+                    }
+                    let footer_y = (w.height - 122).max(494);
+                    w.divider([pad, footer_y, main_span, 1]);
+                    w.label(
+                        HINT,
+                        &self.message,
+                        [pad, footer_y + 12, main_span, 34],
+                        Small,
+                    );
+                    w.btn(CHECK_UPDATE, &update_text, [pad, footer_y + 54, col_w, 42]);
+                    w.btn(
+                        COPY_DIAG,
+                        "Скопировать диагностику",
+                        [
+                            pad + col_w + gap,
+                            footer_y + 54,
+                            main_span - col_w - gap,
+                            42,
+                        ],
+                    );
+                } else {
+                    for (idx, (badge, head, body)) in steps.into_iter().enumerate() {
+                        let cy = 84 + idx as i32 * 132;
+                        w.card(CardSpec {
+                            rect: [pad, cy, main_span, 122],
+                            focus_id: 0,
+                            on_pilot: false,
+                            radius: 10,
+                            search_icon: false,
+                            badge: Some(badge),
+                        });
+                        w.label(
+                            120 + idx as i32,
+                            head,
+                            [pad + 48, cy + 12, main_span - 62, 26],
+                            Bold,
+                        );
+                        w.label(
+                            130 + idx as i32,
+                            body,
+                            [pad + 16, cy + 43, main_span - 32, 70],
+                            Small,
+                        );
+                    }
+                    w.divider([pad, 754, main_span, 1]);
+                    w.label(HINT, &self.message, [pad, 766, main_span, 34], Small);
+                    w.btn(CHECK_UPDATE, &update_text, [pad, 808, half, 40]);
+                    w.btn(
+                        COPY_DIAG,
+                        "Скопировать диагностику",
+                        [main_right - half, 808, half, 40],
+                    );
+                }
             }
         }
     }

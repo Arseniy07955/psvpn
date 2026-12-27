@@ -232,6 +232,15 @@ impl App {
         })
     }
     fn navigate(&mut self, to: Page) {
+        let from = self.page;
+        let transition = match (from, to) {
+            (a, b) if a == b => Transition::None,
+            (Page::Home, _) => Transition::Forward,
+            (Page::Library, Page::Add | Page::Ping | Page::Guide) => Transition::Forward,
+            (_, Page::Home) => Transition::Back,
+            (Page::Add | Page::Ping | Page::Guide, Page::Library) => Transition::Back,
+            _ => Transition::Fade,
+        };
         if matches!(to, Page::Add | Page::Ping | Page::Guide) {
             self.back = self.page;
         }
@@ -242,7 +251,7 @@ impl App {
                 self.query.clear();
                 self.selected=active(&self.data);
                 if self.session.is_some() {
-                    self.render(false);
+                    self.render_with(false, transition);
                     return;
                 }
                 self.status="Шлюз выключен".into();
@@ -268,7 +277,7 @@ impl App {
             Page::Guide=>self.available_update.as_ref().map(|u| format!("Доступно обновление PSVPN {}.", u.version)).unwrap_or_default(),
             _=>String::new(),
         };
-        self.render(false);
+        self.render_with(false, transition);
     }
     fn hint(&mut self, msg: impl Into<String>, alert: bool) {
         self.message = msg.into();
@@ -719,7 +728,7 @@ impl App {
         // Changing the view must not restart or cancel a running gateway.
         if self.page == Page::Home && id == SETTINGS && code == BN_CLICKED {
             self.data.compact = !self.data.compact;
-            self.render(false);
+            self.render_with(false, Transition::Fade);
             self.win.focus(SETTINGS);
             self.win.reveal();
             if !self.read_only {
@@ -1008,6 +1017,11 @@ pub fn run(check: bool) -> Result<(), String> {
                     app.win.set_dpi(dpi, rect);
                     app.render(true);
                 }
+                Event::TransitionDone => {
+                    app.win.size();
+                    app.win.scroll(0);
+                    app.win.hover();
+                }
                 Event::Command(id, code) => {
                     if let Err(msg) = app.command(id, code) {
                         let alert = msg != RESTARTING;
@@ -1144,6 +1158,25 @@ mod tests {
         app.rate = NO_RATE.into();
         app.read_only = false;
         app.data.mtu_override = None;
+        for (page, name) in [
+            (Page::Library, "library"),
+            (Page::Ping, "ping"),
+            (Page::Add, "add"),
+            (Page::Guide, "guide"),
+        ] {
+            app.navigate(page);
+            assert_eq!(app.win.width, full_width);
+            assert!(
+                app.win.extent <= app.win.height,
+                "wide {name} overflow: {} > {}",
+                app.win.extent,
+                app.win.height
+            );
+            if let Some(dir) = std::env::var_os("PSVPN_RENDER_TEST") {
+                app.win
+                    .preview(&std::path::PathBuf::from(dir).join(format!("{name}-804.ppm")));
+            }
+        }
         for width in [610, 474] {
             for (page, name) in [
                 (Page::Home, "home"),
