@@ -26,6 +26,8 @@
 .cargo/config.toml
 .cargo/credentials*
 AGENTS.md
+PRODUCT.md
+DESIGN.md
 *.pdb
 *.obj
 *.lib
